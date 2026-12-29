@@ -11,8 +11,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { PRIVATE_ROOM_COST, WORLDWIDE_ROOM_COST } from '../firebase';
-import { GAME_MODES, GAME_MODE_ORDER, type DifficultyId, type GameModeId } from '../game/gameData';
+import {
+  GAME_MODES,
+  GAME_MODE_ORDER,
+  PRIVATE_ROOM_COST,
+  WORLDWIDE_ROOM_COST,
+  type DifficultyId,
+  type GameModeId,
+} from '../game/gameData';
 import type { GuestAccount } from '../game/guestAuth';
 import type { MemberStatus, RoomDoc, RoomMemberDoc } from '../game/multiplayer';
 

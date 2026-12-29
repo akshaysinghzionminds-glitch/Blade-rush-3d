@@ -1376,10 +1376,35 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const host = req.headers.host || 'localhost';
+      const pathname = new URL(req.url || '/', `http://${host}`).pathname;
+      if (pathname !== '/ws/pvp') {
+        // Leave non-PvP WebSocket upgrades (e.g. Vite HMR on "/") untouched
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: !hmrDisabled,
+        ws: { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1390,9 +1415,6 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
-
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws/pvp' });
 
   interface PvpRoomPlayer {
     uid: string;

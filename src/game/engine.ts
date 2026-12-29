@@ -922,6 +922,15 @@ export class KnifeArenaEngine {
       return;
     }
 
+    if (code === 'KeyB') {
+      if (this.guideOpen) {
+        this.closeGuide();
+      } else if (!this.cutscene) {
+        this.openGuide();
+      }
+      return;
+    }
+
     if (code === 'KeyG') {
       if (this.adminOpen) {
         this.closeAdmin();
@@ -961,7 +970,7 @@ export class KnifeArenaEngine {
       this.repairAllWithR();
     } else if (code === 'KeyH') {
       this.useMedkit();
-    } else if (code === 'KeyE' || code === 'KeyB') {
+    } else if (code === 'KeyE') {
       this.interact();
     }
   };

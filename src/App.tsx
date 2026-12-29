@@ -30,11 +30,6 @@ import {
   Eye,
   Trophy,
 } from 'lucide-react';
-import {
-  OWNER_USERNAME,
-  PRIVATE_ROOM_COST,
-  WORLDWIDE_ROOM_COST,
-} from './firebase';
 import { GuestAuthModal } from './components/GuestAuthModal';
 import { RoomsModal } from './components/RoomsModal';
 import { LockerModal } from './components/LockerModal';
@@ -101,8 +96,10 @@ import {
   MAX_MEDKITS,
   MEDKIT_COST,
   MEDKIT_HEAL_AMOUNT,
+  OWNER_USERNAME,
   PLATINUM_EMPEROR_COIN_MULT,
   PLATINUM_EMPEROR_COST,
+  PRIVATE_ROOM_COST,
   RARITY_COLORS,
   RARITY_NAMES,
   SKILL_EVOLVE_STEP,
@@ -110,6 +107,7 @@ import {
   SKILL_ROLL_COST,
   SKINS,
   STORM_DAMAGE,
+  WORLDWIDE_ROOM_COST,
   applyPlayerDamageUpgrade,
   getArmorMax,
   getArmorRepairCost,
@@ -1129,11 +1127,12 @@ export default function App() {
             type="button"
             data-testid="open-guide-ben-btn"
             onClick={() => engineRef.current?.openGuide()}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-cyan-600/90 hover:bg-cyan-500 border border-cyan-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Guide Ben: PC, Laptop, Controller & Mobile Help"
+            className="flex items-center gap-1 sm:gap-1.5 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-cyan-600/95 hover:bg-cyan-500 border border-cyan-300/70 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Guide Ben [B]: PC, Laptop, Controller & Mobile Help"
           >
             <HelpCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="hidden lg:inline">Guide Ben</span>
+            <span className="sm:hidden">Guide</span>
+            <span className="hidden sm:inline">Guide Ben [B]</span>
           </button>
           <button
             type="button"
@@ -1413,7 +1412,7 @@ export default function App() {
               {hud.adminAuthorized
                 ? ` · G ${hud.adminRole === 'helper' ? 'Tester' : hud.adminRole === 'emperor' ? 'Emperor' : 'Admin'}`
                 : ''}
-              {' '}· WASD Move · Space×2 Double Jump (3.5s) · C Slide · Q Skill · H Medkit · R Repair · Click Throw · F Storm · E/B Talk
+              {' '}· B Guide Ben · WASD Move · Space×2 Double Jump (3.5s) · C Slide · Q Skill · H Medkit · R Repair · Click Throw · F Storm · E Talk
             </div>
           )}
         </div>
@@ -1526,6 +1525,15 @@ export default function App() {
               >
                 <Package className="w-4 h-4" />
                 <span>Locker ({hud.save.crates.length})</span>
+              </button>
+              <button
+                type="button"
+                data-testid="menu-guide-ben-btn"
+                onClick={() => engineRef.current?.openGuide()}
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg bg-cyan-600/90 hover:bg-cyan-500 text-sm font-semibold text-white transition-colors cursor-pointer"
+              >
+                <HelpCircle className="w-4 h-4" />
+                <span>Guide Ben</span>
               </button>
               <button
                 type="button"

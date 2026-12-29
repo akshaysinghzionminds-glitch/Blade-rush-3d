@@ -1,5 +1,4 @@
-import { OWNER_USERNAME_KEY } from '../firebase';
-import type { DifficultyId } from './gameData';
+import { OWNER_USERNAME_KEY, type DifficultyId } from './gameData';
 import { apiFetch, getInMemoryAuthToken, type GuestAccount } from './guestAuth';
 
 export type RoomVisibility = 'private' | 'worldwide';

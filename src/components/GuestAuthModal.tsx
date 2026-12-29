@@ -1,10 +1,11 @@
 import { useState, type FormEvent } from 'react';
-import { KeyRound, ShieldCheck, Swords, UserPlus, LogIn } from 'lucide-react';
+import { HelpCircle, KeyRound, ShieldCheck, Swords, UserPlus, LogIn } from 'lucide-react';
 import {
   loginGuestAccount,
   registerGuestAccount,
   type GuestAuthSession,
 } from '../game/guestAuth';
+import { GuideBenModal } from './GuideBenModal';
 
 interface GuestAuthModalProps {
   onAuthenticated: (session: GuestAuthSession) => void;
@@ -16,6 +17,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -161,13 +163,25 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
           </button>
         </form>
 
-        <div className="mt-4 pt-3 border-t border-white/10 flex items-start gap-2 text-[11px] text-slate-400 leading-snug">
+        <button
+          type="button"
+          data-testid="guest-open-guide-btn"
+          onClick={() => setGuideOpen(true)}
+          className="mt-3 w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-400/40 text-xs font-bold text-cyan-200 transition-colors cursor-pointer"
+        >
+          <HelpCircle className="w-4 h-4 text-cyan-300" />
+          <span>Guide Ben · Controls &amp; Tips (All Devices)</span>
+        </button>
+
+        <div className="mt-3 pt-3 border-t border-white/10 flex items-start gap-2 text-[11px] text-slate-400 leading-snug">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
           <span>
             Each guest username saves coins, knife skins, crates, upgrades, and skill evolutions both offline on your device and synced online whenever connected.
           </span>
         </div>
       </div>
+
+      {guideOpen && <GuideBenModal onClose={() => setGuideOpen(false)} />}
     </div>
   );
 }

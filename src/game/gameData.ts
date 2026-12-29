@@ -2,6 +2,14 @@ export type DifficultyId = 'Normal' | 'Hard' | 'Impossible';
 export type GameModeId = 'wave' | 'pvp' | 'blitz' | 'boss';
 
 export const PVP_MATCH_DURATION_SEC = 600;
+export const OWNER_USERNAME = 'Abhi_owner67';
+export const OWNER_USERNAME_KEY = 'abhi_owner67';
+export const PRIVATE_ROOM_COST = 10_000;
+export const WORLDWIDE_ROOM_COST = 500_000;
+
+export function normalizeUsernameKey(username: string): string {
+  return username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+}
 
 export interface GameModeDef {
   id: GameModeId;
@@ -812,7 +820,8 @@ export const GUIDE_BEN_DEVICES: Record<GuideDeviceId, GuideDeviceSection> = {
       { action: 'Slide (goes under Stronghold gates)', input: 'C' },
       { action: 'Active Skill / Knife Storm', input: 'Q / F' },
       { action: 'Medkit / Quick Repair (Wave Turrets & Armor)', input: 'H / R' },
-      { action: 'Modes / Upgrades / Talk', input: 'P / U / E or B' },
+      { action: 'Modes / Upgrades / Talk', input: 'P / U / E' },
+      { action: 'Open Guide Ben (Anywhere)', input: 'B' },
     ],
     tips: [
       'Click the arena to lock your mouse for crisp 360° flick throws.',
@@ -831,7 +840,7 @@ export const GUIDE_BEN_DEVICES: Record<GuideDeviceId, GuideDeviceSection> = {
       { action: 'Jump & Double Jump (3.5s CD)', input: 'Space (press again in mid-air)' },
       { action: 'Slide Under Gates', input: 'C' },
       { action: 'Skill / Knife Storm / Medkit / Repair', input: 'Q / F / H / R' },
-      { action: 'Open Guide Ben / Talk', input: 'E or B near Ben' },
+      { action: 'Open Guide Ben / Talk', input: 'B (anywhere) or E near Ben' },
     ],
     tips: [
       'If your laptop blocks pointer lock, drag horizontally across the screen to turn quickly.',
