@@ -1,3 +1,15 @@
+import {
+  type BadgeId,
+  type PlayerStats,
+  type QuestSaveState,
+  defaultPlayerStats,
+  defaultQuestSave,
+  normalizeOwnedBadges,
+  normalizePlayerStats,
+  normalizeQuestSave,
+  normalizeUnlockedTitles,
+} from './progression';
+
 export type DifficultyId = 'Normal' | 'Hard' | 'Impossible';
 export type GameModeId = 'wave' | 'pvp' | 'blitz' | 'boss';
 
@@ -268,6 +280,11 @@ export interface SaveData {
   bestDuelStreak: number;
   platinumEmperor: boolean;
   pity: PityState;
+  stats: PlayerStats;
+  quests: QuestSaveState;
+  unlockedTitles: string[];
+  equippedTitle: string;
+  ownedBadges: BadgeId[];
 }
 
 export const SAVE_STORAGE_KEY = 'blade_arena_3d_save_v1';
@@ -1475,6 +1492,11 @@ export function defaultSave(): SaveData {
     bestDuelStreak: 0,
     platinumEmperor: false,
     pity: defaultPity(),
+    stats: defaultPlayerStats(),
+    quests: defaultQuestSave(),
+    unlockedTitles: [],
+    equippedTitle: '',
+    ownedBadges: [],
   };
 }
 
@@ -1568,8 +1590,17 @@ export function normalizeSaveData(raw: unknown): SaveData {
     skillLevel,
     medkits,
     bestDuelStreak: Math.max(0, Math.floor(Number(d.bestDuelStreak) || 0)),
-    platinumEmperor: Boolean(d.platinumEmperor),
+    platinumEmperor: Boolean(d.platinumEmperor) || (Array.isArray(d.ownedBadges) && d.ownedBadges.includes('platinum_emperor')),
     pity: normalizePity(d.pity),
+    stats: normalizePlayerStats(d.stats),
+    quests: normalizeQuestSave(d.quests),
+    unlockedTitles: normalizeUnlockedTitles(d.unlockedTitles),
+    equippedTitle: (() => {
+      const unlocked = normalizeUnlockedTitles(d.unlockedTitles);
+      const eq = typeof d.equippedTitle === 'string' ? d.equippedTitle : '';
+      return eq && unlocked.includes(eq) ? eq : '';
+    })(),
+    ownedBadges: normalizeOwnedBadges(d.ownedBadges, Boolean(d.platinumEmperor)),
   };
 }
 

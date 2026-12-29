@@ -96,6 +96,25 @@ import { DUEL_ROOM_CENTER, DUEL_ROOM_HALF, DuelArenaRoom } from './duelArena';
 import { createKnifeVisual, createPedestal, RobloxRig3D } from './models';
 import { createProceduralTextures, createSignSprite, createStreakSprite, TexturePack } from './textures';
 import type { AdminCommand, AdminRole, PvpKillEvent, PvpMatchState, PvpThrowEvent } from './multiplayer';
+import {
+  BADGE_DEFS,
+  type BadgeId,
+  DIVINE_TITLE_IDS,
+  QUEST_DEFS,
+  type ProgressionEvalContext,
+  type QuestPeriod,
+  TITLE_TIER_META,
+  countClaimableQuests,
+  getBadgeById,
+  getBadgeMultipliers,
+  getBadgeStatus,
+  getDivineProgress,
+  getNewlyUnlockedTitles,
+  getTitleById,
+  hasAllDivineTitles,
+  recordQuestProgress,
+  syncQuestPeriods,
+} from './progression';
 
 export interface PvpLeaderboardRow {
   uid: string;
@@ -168,6 +187,19 @@ export interface HudSnapshot {
   shopOpen: boolean;
   shopMessage: string;
   guideOpen: boolean;
+  progressionOpen: boolean;
+  progressionMessage: string;
+  equippedTitleName: string;
+  equippedTitleColor: string;
+  claimableQuestCount: number;
+  divineTitlesUnlocked: number;
+  divineTitlesTotal: number;
+  hasAllDivineTitles: boolean;
+  testerUnlockedByDivine: boolean;
+  ownedBadges: BadgeId[];
+  badgeCoinMult: number;
+  badgeDmgMult: number;
+  badgeArmorMult: number;
   adminOpen: boolean;
   adminMessage: string;
   adminAuthorized: boolean;
@@ -528,6 +560,8 @@ export class KnifeArenaEngine {
   private shopOpen = false;
   private shopMessage = 'Spend coins to upgrade Armor & Damage (Lv.1 → ∞) or repair & heal.';
   private guideOpen = false;
+  private progressionOpen = false;
+  private progressionMessage = 'Complete Daily, Weekly & Monthly quests, unlock 100 titles, and earn badges!';
   private adminOpen = false;
   private adminMessage = 'Owner Admin Access verified — grant coins, crates, skins, skills & admins.';
   private adminAuthorized = false;
@@ -932,6 +966,15 @@ export class KnifeArenaEngine {
       return;
     }
 
+    if (code === 'KeyJ') {
+      if (this.progressionOpen) {
+        this.closeProgression();
+      } else if (!this.cutscene) {
+        this.openProgression();
+      }
+      return;
+    }
+
     if (code === 'KeyG') {
       if (this.adminOpen) {
         this.closeAdmin();
@@ -942,7 +985,9 @@ export class KnifeArenaEngine {
     }
 
     if (code === 'Escape' || code === 'KeyM') {
-      if (this.guideOpen) {
+      if (this.progressionOpen) {
+        this.closeProgression();
+      } else if (this.guideOpen) {
         this.closeGuide();
       } else if (this.adminOpen) {
         this.closeAdmin();
@@ -1042,6 +1087,7 @@ export class KnifeArenaEngine {
       this.shopOpen ||
       this.adminOpen ||
       this.guideOpen ||
+      this.progressionOpen ||
       this.externalModalOpen
     );
   }
@@ -1365,6 +1411,9 @@ export class KnifeArenaEngine {
         this.playerVel.y = PLAYER_JUMP_VELOCITY * 1.05 * this.balanceConfig.jumpMult;
         this.doubleJumpUsed = true;
         this.doubleJumpCd = DOUBLE_JUMP_COOLDOWN;
+        this.save.stats.doubleJumps += 1;
+        recordQuestProgress(this.save.quests, 'doubleJumps', 1);
+        this.checkAndUnlockTitles(true);
         sound.playDash();
         this.spawnFxRing(this.playerPos, 1.8, '#38bdf8', 0.35);
       }
@@ -1383,6 +1432,9 @@ export class KnifeArenaEngine {
     ) {
       this.slideTimer = PLAYER_SLIDE_TIME;
       this.slideCd = PLAYER_SLIDE_COOLDOWN;
+      this.save.stats.slides += 1;
+      recordQuestProgress(this.save.quests, 'slides', 1);
+      this.checkAndUnlockTitles(true);
       this.slideDir.copy(_v1.lengthSq() > 0.1 ? _v1 : _forward);
     }
     this.touchSlideQueued = false;
@@ -1587,7 +1639,7 @@ export class KnifeArenaEngine {
     this.viewmodelRecoil = 1.0;
     sound.playThrow();
 
-    let dmgMult = 1.0;
+    let dmgMult = this.getBadgeMults().damageMult;
     if (this.buffBerserkLeft > 0) dmgMult *= 1.75;
     if (this.buffEclipseLeft > 0) dmgMult *= 1.5;
     if (this.asuraDemonActive) dmgMult *= 1.6;
@@ -2368,16 +2420,27 @@ export class KnifeArenaEngine {
     this.spawnImpactSparks(bot.group.position.clone().add(new THREE.Vector3(0, 1.2, 0)), '#fbbf24', 12);
     if (!this.inWave) return;
 
+    const badgeMults = this.getBadgeMults();
     const modeMult = this.gameMode ? GAME_MODES[this.gameMode].rewardMult : 1.0;
     const baseReward = this.currentDiff ? getWaveKillReward(this.currentDiff, this.waveNumber) : 120;
-    const emperorMult = this.save.platinumEmperor ? PLATINUM_EMPEROR_COIN_MULT : 1;
     const magnetEvoTier =
       this.save.equippedAbility === 'magnet'
         ? getSkillEvolutionInfo('magnet', this.save.skillLevel).tier
         : 0;
     const magnetMult = this.buffMagnetLeft > 0 ? (magnetEvoTier >= 1 ? 2.0 : 1.5) : 1.0;
-    const reward = Math.round(baseReward * modeMult * emperorMult * this.balanceConfig.coinMult * magnetMult);
+    const reward = Math.round(baseReward * modeMult * badgeMults.coinMult * this.balanceConfig.coinMult * magnetMult);
     this.save.coins = Math.min(MAX_COINS, this.save.coins + reward);
+    this.save.stats.totalKills += 1;
+    this.save.stats.totalCoinsEarned += reward;
+    recordQuestProgress(this.save.quests, 'kills', 1);
+    if (this.gameMode === 'boss') {
+      this.save.stats.bossKills += 1;
+      recordQuestProgress(this.save.quests, 'bossKills', 1);
+    }
+    if (isBlitz) {
+      this.save.stats.blitzKills += 1;
+      recordQuestProgress(this.save.quests, 'blitzKills', 1);
+    }
     this.enemiesKilled += 1;
     this.killProgress += 1;
     this.skillKillXp += 1;
@@ -2409,46 +2472,56 @@ export class KnifeArenaEngine {
       this.spawnMedkitPickup(bot.group.position);
     }
 
-    const crateChance = getCrateDropChance(this.save.platinumEmperor);
+    const crateChance = getCrateDropChance(badgeMults.luckBoost);
 
     if (isBlitz) {
       this.duelRespawnQueue.push({ timer: 2.0, slot: bot.spawnSlot });
       const streakMsg = this.duelStreak >= 2 ? ` · ${this.duelStreak} STREAK!` : '';
       if (Math.random() < crateChance) {
-        const r = rollRarity(this.save.platinumEmperor);
+        const r = rollRarity(badgeMults.luckBoost);
         this.save.crates.push(r);
         this.showToast(`+${reward.toLocaleString()} coins${streakMsg} · ${RARITY_NAMES[r]} crate!`, RARITY_COLORS[r]);
       } else {
         this.showToast(`+${reward.toLocaleString()} coins${streakMsg}`, this.duelStreak >= 3 ? '#fbbf24' : '#38bdf8');
       }
+      this.checkAndUnlockTitles();
       this.saveCurrentProgress();
       this.emitSnapshot(true);
       return;
     }
 
     if (Math.random() < crateChance) {
-      const r = rollRarity(this.save.platinumEmperor);
+      const r = rollRarity(badgeMults.luckBoost);
       this.save.crates.push(r);
       this.showToast(`+${reward.toLocaleString()} coins · ${RARITY_NAMES[r]} crate dropped!`, RARITY_COLORS[r]);
     } else {
       this.showToast(`+${reward.toLocaleString()} coins`, '#fbbf24');
     }
-    this.saveCurrentProgress();
-    this.emitSnapshot(true);
 
     const aliveCount = this.bots.filter((x) => !x.dead).length;
     if (aliveCount <= 0 && this.toSpawn <= 0 && this.currentDiff) {
       const bonus = Math.round(
-        getWaveClearBonus(this.currentDiff, this.waveNumber) * modeMult * emperorMult * this.balanceConfig.coinMult
+        getWaveClearBonus(this.currentDiff, this.waveNumber) * modeMult * badgeMults.coinMult * this.balanceConfig.coinMult
       );
       this.save.coins = Math.min(MAX_COINS, this.save.coins + bonus);
+      this.save.stats.wavesCleared += 1;
+      this.save.stats.totalCoinsEarned += bonus;
+      if (this.waveNumber > this.save.stats.highestWave) {
+        this.save.stats.highestWave = this.waveNumber;
+      }
+      recordQuestProgress(this.save.quests, 'wavesCleared', 1);
+      this.checkAndUnlockTitles();
       this.saveCurrentProgress();
       this.inWave = false;
       this.nextWaveTimer = 3.5;
       this.showToast(`WAVE ${this.waveNumber} CLEARED! +${bonus.toLocaleString()} bonus coins`, '#4ade80');
       this.setStatus(`Wave ${this.waveNumber + 1} starting soon — Press [U] to upgrade!`);
       this.emitSnapshot(true);
+      return;
     }
+    this.checkAndUnlockTitles();
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
   }
 
   private damagePlayer(amount: number, attackerBot?: BotEntity): void {
@@ -2459,11 +2532,13 @@ export class KnifeArenaEngine {
       this.shieldAbsorb -= blocked;
       rem -= blocked;
     }
-    // Equipped player armor absorbs damage NEXT
+    // Equipped player armor absorbs damage NEXT (scaled by badge armor multiplier)
     if (this.save.armorHp > 0) {
-      const absorbed = Math.min(this.save.armorHp, rem);
-      this.save.armorHp -= absorbed;
-      rem -= absorbed;
+      const armorMult = this.getBadgeMults().armorMult;
+      const armorDamage = rem / armorMult;
+      const absorbedScaled = Math.min(this.save.armorHp, armorDamage);
+      this.save.armorHp -= absorbedScaled;
+      rem -= absorbedScaled * armorMult;
       if (this.save.armorHp <= 0) {
         this.save.armorHp = 0;
         const maxArm = getArmorMax(this.save.armorLevel);
@@ -2529,7 +2604,7 @@ export class KnifeArenaEngine {
     this.wavesGroup.add(ring);
     this.stormRings.push({ group: ring, elapsed: 0, duration: 1.0 });
 
-    const stormDmg = applyPlayerDamageUpgrade(STORM_DAMAGE, this.save.damageLevel);
+    const stormDmg = Math.round(applyPlayerDamageUpgrade(STORM_DAMAGE, this.save.damageLevel) * this.getBadgeMults().damageMult);
     for (const b of this.bots) {
       if (b.dead) continue;
       if (Math.hypot(b.group.position.x - this.playerPos.x, b.group.position.z - this.playerPos.z) <= STORM_RADIUS) {
@@ -2825,6 +2900,9 @@ export class KnifeArenaEngine {
           this.showToast(`${evo.evolvedName}: ${nextUses}/${SKILL_MAX_USES} uses left`, '#fbbf24');
         }
       }
+      this.save.stats.abilitiesUsed += 1;
+      recordQuestProgress(this.save.quests, 'abilitiesUsed', 1);
+      this.checkAndUnlockTitles();
       this.saveCurrentProgress();
       this.emitSnapshot(true);
     }
@@ -3695,9 +3773,14 @@ export class KnifeArenaEngine {
     if (this.gameMode !== 'pvp') return;
     if (myUid && evt.killerUid === myUid) {
       sound.playKill();
-      const emperorMult = this.save.platinumEmperor ? PLATINUM_EMPEROR_COIN_MULT : 1;
-      const reward = Math.round(450 * GAME_MODES.pvp.rewardMult * emperorMult * this.balanceConfig.coinMult);
+      const badgeMults = this.getBadgeMults();
+      const reward = Math.round(450 * GAME_MODES.pvp.rewardMult * badgeMults.coinMult * this.balanceConfig.coinMult);
       this.save.coins = Math.min(MAX_COINS, this.save.coins + reward);
+      this.save.stats.pvpKills += 1;
+      this.save.stats.totalKills += 1;
+      this.save.stats.totalCoinsEarned += reward;
+      recordQuestProgress(this.save.quests, 'pvpKills', 1);
+      recordQuestProgress(this.save.quests, 'kills', 1);
       this.duelStreak = evt.killerStreak;
       if (this.duelStreak > (this.save.bestDuelStreak ?? 0)) {
         this.save.bestDuelStreak = this.duelStreak;
@@ -3707,6 +3790,7 @@ export class KnifeArenaEngine {
         this.killProgress = 0;
         this.stormCharges += 1;
       }
+      this.checkAndUnlockTitles();
       this.saveCurrentProgress();
       this.showToast(`ELIMINATED ${evt.victimName}! +${reward.toLocaleString()} coins`, '#38bdf8');
     } else if (myUid && evt.victimUid === myUid) {
@@ -3769,6 +3853,7 @@ export class KnifeArenaEngine {
       this.lockerOpen = false;
       this.shopOpen = false;
       this.guideOpen = false;
+      this.progressionOpen = false;
       this.adminOpen = false;
       this.abilityCd = 0;
       this.slideCd = 0;
@@ -3820,6 +3905,7 @@ export class KnifeArenaEngine {
       this.lockerOpen = false;
       this.shopOpen = false;
       this.guideOpen = false;
+      this.progressionOpen = false;
       this.adminOpen = false;
       for (let i = 0; i < 12; i++) this.spawnBot();
       this.warningText = `BLITZ STRONGHOLD — 12 PRO RIVALS HUNTING YOU!\nNo Turrets · Slide Arches · Double Jump Ready · 1.5× Coins`;
@@ -3870,10 +3956,11 @@ export class KnifeArenaEngine {
     this.lockerOpen = false;
     this.shopOpen = false;
     this.guideOpen = false;
+    this.progressionOpen = false;
     this.adminOpen = false;
     const modeMult = GAME_MODES[this.gameMode].rewardMult;
-    const emperorMult = this.save.platinumEmperor ? PLATINUM_EMPEROR_COIN_MULT : 1;
-    const reward = Math.round(getWaveKillReward(diff, wave) * modeMult * emperorMult * this.balanceConfig.coinMult);
+    const badgeMults = this.getBadgeMults();
+    const reward = Math.round(getWaveKillReward(diff, wave) * modeMult * badgeMults.coinMult * this.balanceConfig.coinMult);
     if (isBoss) {
       this.warningText = `BOSS RUSH STRONGHOLD — WAVE ${wave} (${count} ARMORED CHAMPIONS)\nPure Blade Combat (No Turrets) · 2.5× Coins (+${reward.toLocaleString()}/kill)`;
       this.warningTimer = 5.5;
@@ -3997,6 +4084,7 @@ export class KnifeArenaEngine {
     this.shopOpen = false;
     this.adminOpen = false;
     this.guideOpen = false;
+    this.progressionOpen = false;
     if (document.pointerLockElement) document.exitPointerLock?.();
     this.emitSnapshot(true);
   }
@@ -4012,6 +4100,7 @@ export class KnifeArenaEngine {
     this.shopOpen = false;
     this.adminOpen = false;
     this.guideOpen = false;
+    this.progressionOpen = false;
     if (document.pointerLockElement) document.exitPointerLock?.();
     this.emitSnapshot(true);
   }
@@ -4027,6 +4116,7 @@ export class KnifeArenaEngine {
     this.lockerOpen = false;
     this.adminOpen = false;
     this.guideOpen = false;
+    this.progressionOpen = false;
     if (document.pointerLockElement) document.exitPointerLock?.();
     this.emitSnapshot(true);
   }
@@ -4042,6 +4132,7 @@ export class KnifeArenaEngine {
     this.lockerOpen = false;
     this.shopOpen = false;
     this.adminOpen = false;
+    this.progressionOpen = false;
     if (document.pointerLockElement) document.exitPointerLock?.();
     this.emitSnapshot(true);
   }
@@ -4051,7 +4142,210 @@ export class KnifeArenaEngine {
     this.emitSnapshot(true);
   }
 
+  public openProgression(): void {
+    this.save.quests = syncQuestPeriods(this.save.quests);
+    this.checkAndUnlockTitles(true);
+    this.progressionOpen = true;
+    this.menuOpen = false;
+    this.lockerOpen = false;
+    this.shopOpen = false;
+    this.adminOpen = false;
+    this.guideOpen = false;
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    this.emitSnapshot(true);
+  }
+
+  public closeProgression(): void {
+    this.progressionOpen = false;
+    this.emitSnapshot(true);
+  }
+
+  private getBadgeMults() {
+    return getBadgeMultipliers(this.save.ownedBadges, this.save.platinumEmperor);
+  }
+
+  private buildProgressionContext(): ProgressionEvalContext {
+    const uniqueSkins = new Set<number>();
+    for (const item of this.save.inventory) {
+      uniqueSkins.add(item.skin);
+    }
+    return {
+      coins: this.save.coins,
+      armorLevel: this.save.armorLevel,
+      damageLevel: this.save.damageLevel,
+      gunLevel: this.save.gunLevel,
+      skillLevel: this.save.skillLevel,
+      bestDuelStreak: this.save.bestDuelStreak,
+      uniqueSkinsOwned: uniqueSkins.size,
+      totalKnivesOwned: this.save.inventory.length,
+      ownedAbilitiesCount: this.save.ownedAbilities.length,
+      ownedCharactersCount: this.save.ownedCharacters.length,
+      platinumEmperor: this.save.platinumEmperor || this.save.ownedBadges.includes('platinum_emperor'),
+      ownedBadges: this.save.ownedBadges,
+      stats: this.save.stats,
+    };
+  }
+
+  private checkAndUnlockTitles(silent = false): boolean {
+    const ctx = this.buildProgressionContext();
+    const newly = getNewlyUnlockedTitles(this.save.unlockedTitles, ctx);
+    if (newly.length === 0) return false;
+    let unlockedDivine = false;
+    for (const t of newly) {
+      this.save.unlockedTitles.push(t.id);
+      if (t.tier === 'divine') unlockedDivine = true;
+    }
+    if (!silent) {
+      const top = newly[newly.length - 1];
+      const meta = TITLE_TIER_META[top.tier];
+      this.showToast(
+        newly.length > 1
+          ? `UNLOCKED ${newly.length} TITLES! Latest: ${top.name} (${meta.label})`
+          : `TITLE UNLOCKED: ${top.name} (${meta.label})`,
+        meta.color
+      );
+    }
+    if (unlockedDivine) {
+      this.recomputeEffectiveAccess();
+      const hasPlat = this.save.platinumEmperor || this.save.ownedBadges.includes('platinum_emperor');
+      if (hasPlat && hasAllDivineTitles(this.save.unlockedTitles, ctx)) {
+        this.showToast('ALL 8 DIVINE TITLES + PLATINUM EMPEROR! Tester (25%) Power Unlocked!', '#fde047');
+      }
+    }
+    return true;
+  }
+
+  public claimQuest(period: QuestPeriod, questId: string): void {
+    sound.unlock();
+    this.save.quests = syncQuestPeriods(this.save.quests);
+    const def = QUEST_DEFS.find((q) => q.period === period && q.id === questId);
+    if (!def) {
+      this.progressionMessage = 'Quest not found.';
+      this.emitSnapshot(true);
+      return;
+    }
+    const bucket = this.save.quests[period];
+    if (bucket.claimed.includes(questId)) {
+      this.progressionMessage = `"${def.title}" was already claimed.`;
+      this.emitSnapshot(true);
+      return;
+    }
+    const progress = bucket.progress[def.metric] ?? 0;
+    if (progress < def.target) {
+      this.progressionMessage = `Complete "${def.title}" first (${progress.toLocaleString()}/${def.target.toLocaleString()}).`;
+      this.emitSnapshot(true);
+      return;
+    }
+    bucket.claimed.push(questId);
+    this.save.coins = Math.min(MAX_COINS, this.save.coins + def.reward.coins);
+    this.save.stats.totalCoinsEarned += def.reward.coins;
+    this.save.stats.questsClaimed += 1;
+    for (const c of def.reward.crates) {
+      this.save.crates.push(c);
+    }
+    if (def.reward.medkits) {
+      this.save.medkits = Math.min(MAX_MEDKITS, this.save.medkits + def.reward.medkits);
+    }
+    if (def.reward.skillLevels) {
+      this.save.skillLevel = Math.min(1_000_000, this.save.skillLevel + def.reward.skillLevels);
+    }
+    if (period === 'daily' || period === 'weekly') {
+      recordQuestProgress(this.save.quests, 'questsClaimed', 1);
+    }
+    const parts: string[] = [`+${def.reward.coins.toLocaleString()} coins`];
+    if (def.reward.crates.length > 0) parts.push(`${def.reward.crates.length} crate${def.reward.crates.length > 1 ? 's' : ''}`);
+    if (def.reward.medkits) parts.push(`+${def.reward.medkits} medkit${def.reward.medkits > 1 ? 's' : ''}`);
+    if (def.reward.skillLevels) parts.push(`+${def.reward.skillLevels} Skill Lv`);
+    this.progressionMessage = `Claimed "${def.title}": ${parts.join(' · ')}!`;
+    this.showToast(`QUEST CLAIMED: ${def.title} (${parts.join(' · ')})`, '#4ade80');
+    sound.playCrateOpen(period === 'monthly' ? 3 : period === 'weekly' ? 2 : 1);
+    this.checkAndUnlockTitles();
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
+  public equipTitle(titleId: string): void {
+    sound.unlock();
+    if (!titleId) {
+      this.save.equippedTitle = '';
+      this.progressionMessage = 'Title unequipped.';
+      this.saveCurrentProgress();
+      this.emitSnapshot(true);
+      return;
+    }
+    const def = getTitleById(titleId);
+    if (!def || !this.save.unlockedTitles.includes(titleId)) {
+      this.progressionMessage = 'Unlock this title before equipping it.';
+      this.emitSnapshot(true);
+      return;
+    }
+    this.save.equippedTitle = titleId;
+    this.progressionMessage = `Equipped title: ${def.name}`;
+    this.showToast(`Equipped Title: ${def.name}`, TITLE_TIER_META[def.tier].color);
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
+  public buyBadge(badgeId: BadgeId): void {
+    sound.unlock();
+    const badge = getBadgeById(badgeId);
+    if (!badge) return;
+    this.checkAndUnlockTitles(true);
+    const ctx = this.buildProgressionContext();
+    const status = getBadgeStatus(badge, this.save.unlockedTitles, ctx);
+    if (status.owned) {
+      const msg = `${badge.name} Badge is already owned and active!`;
+      this.progressionMessage = msg;
+      this.shopMessage = msg;
+      this.emitSnapshot(true);
+      return;
+    }
+    if (!status.requirementsMet) {
+      const missing = status.reqs.filter((r) => !r.met).map((r) => `${r.label} (${r.current.toLocaleString()}/${r.target.toLocaleString()})`);
+      const msg = `Requirements not met for ${badge.name}: ${missing.join(' · ')}`;
+      this.progressionMessage = msg;
+      this.shopMessage = msg;
+      this.showToast(`Complete requirements for ${badge.name} first!`, '#f87171');
+      this.emitSnapshot(true);
+      return;
+    }
+    if (!status.canAfford) {
+      const msg = `Need ${badge.cost.toLocaleString()} coins to claim ${badge.name}!`;
+      this.progressionMessage = msg;
+      this.shopMessage = msg;
+      this.showToast(msg, '#f87171');
+      this.emitSnapshot(true);
+      return;
+    }
+    this.save.coins -= badge.cost;
+    if (!this.save.ownedBadges.includes(badge.id)) {
+      this.save.ownedBadges.push(badge.id);
+    }
+    if (badge.id === 'platinum_emperor') {
+      this.save.platinumEmperor = true;
+    }
+    this.recomputeEffectiveAccess();
+    sound.playCrateOpen(badge.id === 'celestial_omnipotent' || badge.id === 'platinum_emperor' ? 4 : 3);
+    const testerBonus =
+      badge.id === 'platinum_emperor' && hasAllDivineTitles(this.save.unlockedTitles, this.buildProgressionContext())
+        ? ' · TESTER (25%) UNLOCKED!'
+        : badge.id === 'celestial_omnipotent'
+          ? ' · TESTER (25%) ACTIVE!'
+          : '';
+    const msg = `${badge.name.toUpperCase()} UNLOCKED! ${badge.perks.join(' · ')}${testerBonus}`;
+    this.progressionMessage = msg;
+    this.shopMessage = msg;
+    this.showToast(`${badge.name} BADGE CLAIMED!${testerBonus}`, badge.accent);
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
   private recomputeEffectiveAccess(): void {
+    const hasPlat = this.save.platinumEmperor || this.save.ownedBadges.includes('platinum_emperor');
+    const hasCelestial = this.save.ownedBadges.includes('celestial_omnipotent');
+    const divineUnlocked = hasAllDivineTitles(this.save.unlockedTitles, this.buildProgressionContext());
+    const testerEarned = !this.isAccountBanned && ((hasPlat && divineUnlocked) || hasCelestial);
+
     if (this.isSuperAdmin) {
       this.adminAuthorized = true;
       this.isCoOwner = false;
@@ -4062,12 +4356,21 @@ export class KnifeArenaEngine {
       this.isCoOwner = this.grantedRole === 'co_owner';
       this.adminRole = this.grantedRole !== 'none' ? this.grantedRole : 'admin';
       const perms = new Set<AdminCommand>(this.grantedPermissions);
-      if (this.save.platinumEmperor) {
+      if (testerEarned) {
+        perms.add('coins');
+        perms.add('crates');
+        perms.add('repair');
+      } else if (hasPlat) {
         perms.add('coins');
         perms.add('repair');
       }
       this.adminPermissions = Array.from(perms);
-    } else if (this.save.platinumEmperor && !this.isAccountBanned) {
+    } else if (testerEarned) {
+      this.adminAuthorized = true;
+      this.isCoOwner = false;
+      this.adminRole = 'helper';
+      this.adminPermissions = ['coins', 'crates', 'repair'];
+    } else if (hasPlat && !this.isAccountBanned) {
       this.adminAuthorized = true;
       this.isCoOwner = false;
       this.adminRole = 'emperor';
@@ -4143,6 +4446,14 @@ export class KnifeArenaEngine {
       ownedCharacters: [...this.save.ownedCharacters],
       customCharacter: this.save.customCharacter ? { ...this.save.customCharacter } : undefined,
       pity: { ...this.save.pity },
+      stats: { ...this.save.stats },
+      quests: {
+        daily: { ...this.save.quests.daily, progress: { ...this.save.quests.daily.progress }, claimed: [...this.save.quests.daily.claimed] },
+        weekly: { ...this.save.quests.weekly, progress: { ...this.save.quests.weekly.progress }, claimed: [...this.save.quests.weekly.claimed] },
+        monthly: { ...this.save.quests.monthly, progress: { ...this.save.quests.monthly.progress }, claimed: [...this.save.quests.monthly.claimed] },
+      },
+      unlockedTitles: [...this.save.unlockedTitles],
+      ownedBadges: [...this.save.ownedBadges],
     };
   }
 
@@ -4271,6 +4582,7 @@ export class KnifeArenaEngine {
     this.authBlocked = !accountKey;
     this.tamperFlags = [];
     this.lastVisionFrame = '';
+    this.lastVisionCaptureAt = 0;
     this.stopWave();
     this.resetPlayer();
     this.abilityCd = 0;
@@ -4286,9 +4598,12 @@ export class KnifeArenaEngine {
     this.shopOpen = false;
     this.adminOpen = false;
     this.guideOpen = false;
+    this.progressionOpen = false;
 
     if (accountKey) {
       this.save = serverSave ? normalizeSaveData(serverSave) : loadSave(accountKey);
+      this.save.quests = syncQuestPeriods(this.save.quests);
+      this.checkAndUnlockTitles(true);
       this.integrityHash = this.computeSaveChecksum(this.save);
       persistSave(this.save, accountKey);
     } else {
@@ -4603,25 +4918,7 @@ export class KnifeArenaEngine {
   }
 
   public buyPlatinumEmperor(): void {
-    sound.unlock();
-    if (this.save.platinumEmperor) {
-      this.shopMessage = 'Platinum Emperor Badge is already active! (5× Coins · Emperor Luck · 15% Admin)';
-      this.emitSnapshot(true);
-      return;
-    }
-    if (this.save.coins < PLATINUM_EMPEROR_COST) {
-      this.shopMessage = `Need ${PLATINUM_EMPEROR_COST.toLocaleString()} coins (5B) to claim Platinum Emperor!`;
-      this.emitSnapshot(true);
-      return;
-    }
-    this.save.coins -= PLATINUM_EMPEROR_COST;
-    this.save.platinumEmperor = true;
-    this.recomputeEffectiveAccess();
-    sound.playCrateOpen(4);
-    this.shopMessage = 'PLATINUM EMPEROR UNLOCKED! 5× Coins, Boosted Luck & 15% Admin Power active!';
-    this.showToast('PLATINUM EMPEROR CLAIMED! 5× Coins · Emperor Luck · 15% Admin', '#e2e8f0');
-    this.saveCurrentProgress();
-    this.emitSnapshot(true);
+    this.buyBadge('platinum_emperor');
   }
 
   public rollSkill(free = false): void {
@@ -4635,12 +4932,15 @@ export class KnifeArenaEngine {
     if (!free) {
       this.save.coins -= SKILL_ROLL_COST;
     }
-    const rolled = rollRandomAbility(this.save.platinumEmperor);
+    const rolled = rollRandomAbility(this.getBadgeMults().luckBoost);
     if (!this.save.ownedAbilities.includes(rolled)) {
       this.save.ownedAbilities.push(rolled);
     }
     this.save.abilityUses[rolled] = SKILL_MAX_USES;
     this.save.equippedAbility = rolled;
+    this.save.stats.skillsRolled += 1;
+    recordQuestProgress(this.save.quests, 'skillsRolled', 1);
+    this.checkAndUnlockTitles();
     sound.playCrateOpen(ABILITIES[rolled].rarity);
     this.lastRolledSkill = { rolledId: rolled, timestamp: Date.now() };
     const evo = getSkillEvolutionInfo(rolled, this.save.skillLevel);
@@ -4933,7 +5233,7 @@ export class KnifeArenaEngine {
       openedCount += 1;
       const crateTier = this.save.crates.splice(idx, 1)[0];
       const chest = CHEST_DEFS[crateTier] ?? CHEST_DEFS[0];
-      const drop = rollChestDrop(crateTier, this.save.pity, Math.random, this.save.platinumEmperor);
+      const drop = rollChestDrop(crateTier, this.save.pity, Math.random, this.getBadgeMults().luckBoost);
       this.save.pity = drop.nextPity;
       const r = drop.rarity;
 
@@ -5045,6 +5345,9 @@ export class KnifeArenaEngine {
         ...summaryLines.slice(0, 4),
       ];
     }
+    this.save.stats.cratesOpened += openedCount;
+    recordQuestProgress(this.save.quests, 'cratesOpened', openedCount);
+    this.checkAndUnlockTitles();
     this.lastUnboxedKnife = bestResult;
     this.lockerInfo =
       openedCount > 1
@@ -5208,11 +5511,20 @@ export class KnifeArenaEngine {
     if (this.chronoSlowLeft > 0) buffTags.push(`CHRONO ${this.chronoSlowLeft.toFixed(0)}s`);
     if (this.shieldAbsorb > 0) buffTags.push(`SHIELD ${Math.round(this.shieldAbsorb)}`);
 
+    const badgeMults = this.getBadgeMults();
+    const eqTitleDef = this.save.equippedTitle ? getTitleById(this.save.equippedTitle) : null;
+    const eqTitleMeta = eqTitleDef ? TITLE_TIER_META[eqTitleDef.tier] : null;
+    const syncedQuests = syncQuestPeriods(this.save.quests);
+    const divProg = getDivineProgress(this.save.unlockedTitles, this.buildProgressionContext());
+    const hasPlatBadge = this.save.platinumEmperor || this.save.ownedBadges.includes('platinum_emperor');
+    const testerUnlockedByDivine =
+      (hasPlatBadge && divProg.allUnlocked) || this.save.ownedBadges.includes('celestial_omnipotent');
+
     this.onSnapshot({
       health: this.playerHealth,
       maxHealth: PLAYER_MAX_HEALTH,
-      armorHp: this.save.armorHp,
-      armorMax: getArmorMax(this.save.armorLevel),
+      armorHp: Math.round(this.save.armorHp * badgeMults.armorMult),
+      armorMax: Math.round(getArmorMax(this.save.armorLevel) * badgeMults.armorMult),
       armorLevel: this.save.armorLevel,
       damageLevel: this.save.damageLevel,
       gunLevel: this.save.gunLevel,
@@ -5224,7 +5536,7 @@ export class KnifeArenaEngine {
       inWave: this.inWave,
       battleActive: this.battleActive,
       waveNumber: this.waveNumber,
-      waveKillReward: this.currentDiff ? Math.round(getWaveKillReward(this.currentDiff, Math.max(1, this.waveNumber)) * (this.gameMode ? GAME_MODES[this.gameMode].rewardMult : 1)) : 100,
+      waveKillReward: this.currentDiff ? Math.round(getWaveKillReward(this.currentDiff, Math.max(1, this.waveNumber)) * (this.gameMode ? GAME_MODES[this.gameMode].rewardMult : 1) * badgeMults.coinMult) : 100,
       nextWaveIn: this.nextWaveTimer,
       difficulty: this.currentDiff,
       gameMode: this.gameMode,
@@ -5271,6 +5583,19 @@ export class KnifeArenaEngine {
       shopOpen: this.shopOpen,
       shopMessage: this.shopMessage,
       guideOpen: this.guideOpen,
+      progressionOpen: this.progressionOpen,
+      progressionMessage: this.progressionMessage,
+      equippedTitleName: eqTitleDef ? eqTitleDef.name : '',
+      equippedTitleColor: eqTitleMeta ? eqTitleMeta.color : '#cbd5e1',
+      claimableQuestCount: countClaimableQuests(syncedQuests),
+      divineTitlesUnlocked: divProg.unlocked,
+      divineTitlesTotal: divProg.total,
+      hasAllDivineTitles: divProg.allUnlocked,
+      testerUnlockedByDivine,
+      ownedBadges: [...this.save.ownedBadges],
+      badgeCoinMult: badgeMults.coinMult,
+      badgeDmgMult: badgeMults.damageMult,
+      badgeArmorMult: badgeMults.armorMult,
       adminOpen: this.adminOpen,
       adminMessage: this.adminMessage,
       adminAuthorized: this.adminAuthorized,
@@ -5315,6 +5640,14 @@ export class KnifeArenaEngine {
         ownedCharacters: [...this.save.ownedCharacters],
         customCharacter: this.save.customCharacter ? { ...this.save.customCharacter } : undefined,
         pity: { ...this.save.pity },
+        stats: { ...this.save.stats },
+        quests: {
+          daily: { ...syncedQuests.daily, progress: { ...syncedQuests.daily.progress }, claimed: [...syncedQuests.daily.claimed] },
+          weekly: { ...syncedQuests.weekly, progress: { ...syncedQuests.weekly.progress }, claimed: [...syncedQuests.weekly.claimed] },
+          monthly: { ...syncedQuests.monthly, progress: { ...syncedQuests.monthly.progress }, claimed: [...syncedQuests.monthly.claimed] },
+        },
+        unlockedTitles: [...this.save.unlockedTitles],
+        ownedBadges: [...this.save.ownedBadges],
       },
     });
   }

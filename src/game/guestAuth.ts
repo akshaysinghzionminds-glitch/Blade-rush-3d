@@ -327,9 +327,6 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
     if (
       res.status === 405 ||
       res.status === 501 ||
-      res.status === 502 ||
-      res.status === 503 ||
-      res.status === 504 ||
       (res.status === 404 && !hasJsonError)
     ) {
       backendUnavailable = true;

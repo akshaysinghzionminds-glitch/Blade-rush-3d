@@ -191,7 +191,7 @@ export function subscribeMyAccess(
   if (!initialAccess) {
     poll();
   }
-  const timer = window.setInterval(poll, account.isOwner ? 15000 : 5000);
+  const timer = window.setInterval(poll, account.isOwner ? 15000 : 3000);
   return () => {
     stopped = true;
     window.clearInterval(timer);
@@ -225,6 +225,9 @@ function saveOfflineGrant(
   const targetKey = normalizeUsernameKey(clean);
   if (targetKey === OWNER_USERNAME_KEY) {
     throw new Error('Owner already holds permanent 100% access.');
+  }
+  if (readOfflineBans()[targetKey]) {
+    throw new Error('This player is currently banned. Unban them first before granting staff powers.');
   }
   const cleanPerms = sanitizePermissions(permissions);
   const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
@@ -365,19 +368,30 @@ export async function listAdminGrants(): Promise<AdminGrantDoc[]> {
   }
 }
 
+export interface GrantActionResult extends AdminGrantDoc {
+  accountExists?: boolean;
+  offlineOnly?: boolean;
+}
+
+export interface BanActionResult extends BanEntryDoc {
+  accountExists?: boolean;
+  offlineOnly?: boolean;
+}
+
 export async function grantAdminByUsername(
   username: string,
   permissions: AdminCommand[],
   role?: AdminRole
-): Promise<AdminGrantDoc> {
+): Promise<GrantActionResult> {
   const clean = username.trim();
   const cleanPerms = sanitizePermissions(permissions);
   const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
   if (isBackendUnavailableMode()) {
-    return saveOfflineGrant(clean, cleanPerms, resolvedRole);
+    const entry = saveOfflineGrant(clean, cleanPerms, resolvedRole);
+    return { ...entry, offlineOnly: true };
   }
   try {
-    const res = await apiFetch<{ grant: AdminGrantDoc }>('/api/admin/grants', {
+    const res = await apiFetch<{ grant: AdminGrantDoc; accountExists?: boolean }>('/api/admin/grants', {
       method: 'POST',
       body: JSON.stringify({
         username: clean,
@@ -385,11 +399,12 @@ export async function grantAdminByUsername(
         role: resolvedRole,
       }),
     });
-    return res.grant;
+    return { ...res.grant, accountExists: res.accountExists, offlineOnly: false };
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
     markBackendUnavailable();
-    return saveOfflineGrant(clean, cleanPerms, resolvedRole);
+    const entry = saveOfflineGrant(clean, cleanPerms, resolvedRole);
+    return { ...entry, offlineOnly: true };
   }
 }
 
@@ -449,20 +464,22 @@ export async function listBans(): Promise<BanEntryDoc[]> {
   }
 }
 
-export async function banTargetId(rawTarget: string, rawReason = ''): Promise<BanEntryDoc> {
+export async function banTargetId(rawTarget: string, rawReason = ''): Promise<BanActionResult> {
   if (isBackendUnavailableMode()) {
-    return saveOfflineBan(rawTarget, rawReason);
+    const entry = saveOfflineBan(rawTarget, rawReason);
+    return { ...entry, offlineOnly: true };
   }
   try {
-    const res = await apiFetch<{ ban: BanEntryDoc }>('/api/admin/bans', {
+    const res = await apiFetch<{ ban: BanEntryDoc; accountExists?: boolean }>('/api/admin/bans', {
       method: 'POST',
       body: JSON.stringify({ target: rawTarget.trim(), reason: rawReason.trim() }),
     });
-    return res.ban;
+    return { ...res.ban, accountExists: res.accountExists, offlineOnly: false };
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
     markBackendUnavailable();
-    return saveOfflineBan(rawTarget, rawReason);
+    const entry = saveOfflineBan(rawTarget, rawReason);
+    return { ...entry, offlineOnly: true };
   }
 }
 
@@ -877,7 +894,8 @@ export interface PlayerTrackingHandlers {
     antiCheatRecords: AntiCheatRecord[];
   }) => void;
   onPlayerUpdate?: (player: LivePlayerTelemetry) => void;
-  onBanned?: () => void;
+  onAccessUpdate?: (access: AccessState) => void;
+  onBanned?: (reason?: string) => void;
 }
 
 export class PlayerTrackingRealtimeClient {
@@ -947,8 +965,11 @@ export class PlayerTrackingRealtimeClient {
             );
           } else if (msg.type === 'track:player_update' && msg.payload) {
             this.handlers.onPlayerUpdate?.(msg.payload as LivePlayerTelemetry);
+          } else if (msg.type === 'track:access_update' && msg.payload) {
+            this.handlers.onAccessUpdate?.(msg.payload as AccessState);
           } else if (msg.type === 'track:banned') {
-            this.handlers.onBanned?.();
+            const p = msg.payload as { reason?: string } | undefined;
+            this.handlers.onBanned?.(p?.reason);
           }
         } catch {
           // Ignore malformed WS message

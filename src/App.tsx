@@ -39,7 +39,9 @@ import { ChestCutsceneOverlay } from './components/ChestCutsceneOverlay';
 import { MobileControls } from './components/MobileControls';
 import { GuideBenModal } from './components/GuideBenModal';
 import { LiveTrackerModal } from './components/LiveTrackerModal';
+import { ProgressionModal } from './components/ProgressionModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { getBadgeById, getBadgeStatus } from './game/progression';
 import { detectMobileDevice } from './game/mobileInput';
 import {
   buildOfflineAccess,
@@ -454,9 +456,11 @@ export default function App() {
     );
   }, [guestAccount, roomsOpen, isBanned, trackerOpen, spectatedPlayerKey]);
 
-  // Global [V] shortcut for Owner / Co-Owner to open Live Player Tracker & Vision
+  // Global [V] shortcut for Owner / Co-Owner / Admin to open Live Player Tracker & Vision
   useEffect(() => {
-    const canTrack = Boolean(guestAccount && !isBanned && (hud?.isSuperAdmin || hud?.isCoOwner));
+    const canTrack = Boolean(
+      guestAccount && !isBanned && (hud?.isSuperAdmin || hud?.isCoOwner || hud?.adminRole === 'admin')
+    );
     if (!canTrack) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'KeyV' || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -474,7 +478,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [guestAccount, isBanned, hud?.isSuperAdmin, hud?.isCoOwner]);
+  }, [guestAccount, isBanned, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminRole]);
 
   // Connect real-time /ws/track WebSocket for presence, anti-cheat & live POV streaming
   useEffect(() => {
@@ -508,8 +512,46 @@ export default function App() {
           return copy;
         });
       },
-      onBanned: () => {
+      onAccessUpdate: (access) => {
+        setIsBanned(access.isBanned);
+        setBanReason(access.banReason);
+        engineRef.current?.setAdminAccess(
+          access.isAdmin,
+          access.isSuperAdmin,
+          access.permissions,
+          access.role,
+          access.isBanned
+        );
+        if (access.isBanned) {
+          setActiveRoom(null);
+          setMyMemberStatus(null);
+          setRoomMembers([]);
+          setRoomsOpen(false);
+          setTrackerOpen(false);
+          setSpectatedPlayerKey(null);
+          engineRef.current?.syncRemotePlayers([], null);
+        }
+        if (access.isSuperAdmin || access.isCoOwner) {
+          void Promise.all([listAdminGrants(), listBans()])
+            .then(([grants, bans]) => {
+              setAdminGrants(grants);
+              setBansList(bans);
+            })
+            .catch(() => {});
+        } else {
+          setAdminGrants([]);
+          setBansList([]);
+        }
+        if (!access.isSuperAdmin && !access.isCoOwner && access.role !== 'admin') {
+          setTrackerOpen(false);
+          setSpectatedPlayerKey(null);
+        }
+      },
+      onBanned: (reason) => {
         setIsBanned(true);
+        if (reason) setBanReason(reason);
+        setTrackerOpen(false);
+        setSpectatedPlayerKey(null);
       },
     });
     trackClientRef.current = client;
@@ -609,11 +651,13 @@ export default function App() {
     };
   }, [guestAccount, isBanned, beingWatched, trackerOpen, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminRole]);
 
-  // Subscribe to real-time player roster & active target POV stream for Owner / Co-Owner
+  // Subscribe to real-time player roster & active target POV stream for Owner / Co-Owner / Admin
   const defaultWatchKey = livePlayersList[0]?.usernameKey ?? null;
   const effectiveWatchTarget = spectatedPlayerKey ?? (trackerOpen ? defaultWatchKey : null);
   useEffect(() => {
-    const canViewVision = Boolean(hud?.isSuperAdmin || hud?.isCoOwner);
+    const canViewVision = Boolean(
+      hud?.isSuperAdmin || hud?.isCoOwner || hud?.adminRole === 'admin'
+    );
     const activeWatch = Boolean(
       guestAccount &&
         !isBanned &&
@@ -651,6 +695,7 @@ export default function App() {
     isBanned,
     hud?.isSuperAdmin,
     hud?.isCoOwner,
+    hud?.adminRole,
     hud?.adminOpen,
     trackerOpen,
     spectatedPlayerKey,
@@ -903,9 +948,19 @@ export default function App() {
       setAdminGrantUsername('');
       selectGrantRolePreset('helper');
       const preset = ADMIN_ROLE_PRESETS[created.role];
-      setAdminManageMsg(
-        `Granted ${preset.label} (${preset.powerPct}% · ${created.permissions.length} cmds) to ${created.username}.`
-      );
+      if (created.offlineOnly) {
+        setAdminManageMsg(
+          `Saved ${preset.label} (${preset.powerPct}%) for ${created.username} on THIS device only — open the live server app so powers apply to other players.`
+        );
+      } else if (created.accountExists === false) {
+        setAdminManageMsg(
+          `Pre-granted ${preset.label} (${preset.powerPct}%) for ${created.username} — no account with that exact username exists yet (activates when they register as ${created.username}).`
+        );
+      } else {
+        setAdminManageMsg(
+          `Granted ${preset.label} (${preset.powerPct}% · ${created.permissions.length} cmds) to ${created.username} — applied live!`
+        );
+      }
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not grant commands.');
     }
@@ -924,7 +979,11 @@ export default function App() {
       setAdminGrants((prev) =>
         prev.map((g) => (g.usernameKey === grant.usernameKey ? { ...g, permissions: saved } : g))
       );
-      setAdminManageMsg(`Updated ${grant.username}: ${saved.length} command(s) allowed.`);
+      setAdminManageMsg(
+        isBackendUnavailableMode()
+          ? `Updated ${grant.username} on THIS device only (${saved.length} cmds).`
+          : `Updated ${grant.username}: ${saved.length} command(s) allowed live.`
+      );
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not update commands.');
     }
@@ -944,7 +1003,9 @@ export default function App() {
         )
       );
       setAdminManageMsg(
-        `Changed ${grant.username} to ${ADMIN_ROLE_PRESETS[nextRole].label} (${ADMIN_ROLE_PRESETS[nextRole].powerPct}%).`
+        isBackendUnavailableMode()
+          ? `Changed ${grant.username} to ${ADMIN_ROLE_PRESETS[nextRole].label} on THIS device only.`
+          : `Changed ${grant.username} to ${ADMIN_ROLE_PRESETS[nextRole].label} (${ADMIN_ROLE_PRESETS[nextRole].powerPct}%) — applied live!`
       );
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not change role.');
@@ -959,7 +1020,11 @@ export default function App() {
     try {
       await revokeAdminByKey(usernameKey);
       setAdminGrants((prev) => prev.filter((g) => g.usernameKey !== usernameKey));
-      setAdminManageMsg(`Removed admin command access from ${username}.`);
+      setAdminManageMsg(
+        isBackendUnavailableMode()
+          ? `Removed access from ${username} on THIS device only.`
+          : `Removed admin command access from ${username} — applied live!`
+      );
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not remove access.');
     }
@@ -976,11 +1041,22 @@ export default function App() {
       const entry = await banTargetId(target, reason);
       setBansList((prev) => [...prev.filter((b) => b.banKey !== entry.banKey), entry]);
       setAdminGrants((prev) => prev.filter((g) => g.usernameKey !== entry.banKey));
+      setLivePlayersList((prev) => prev.filter((p) => p.usernameKey !== entry.banKey));
       if (!rawTarget) {
         setBanTargetInput('');
         setBanReasonInput('');
       }
-      setAdminManageMsg(`Banned guest user: ${entry.targetValue}.`);
+      if (entry.offlineOnly) {
+        setAdminManageMsg(
+          `Saved ban for ${entry.targetValue} on THIS device only — open the live server app so bans kick other players.`
+        );
+      } else if (entry.accountExists === false) {
+        setAdminManageMsg(
+          `Blocked username ${entry.targetValue} — no account with that exact name exists yet (blocked if they try to register).`
+        );
+      } else {
+        setAdminManageMsg(`Banned guest user ${entry.targetValue} — disconnected and blocked live!`);
+      }
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not ban user.');
     }
@@ -1028,6 +1104,7 @@ export default function App() {
     !hud.lockerOpen &&
     !hud.shopOpen &&
     !hud.guideOpen &&
+    !hud.progressionOpen &&
     !hud.adminOpen &&
     !roomsOpen &&
     !trackerOpen &&
@@ -1273,13 +1350,24 @@ export default function App() {
               <span className="hidden md:inline text-amber-300 font-bold">· Owner</span>
             )}
           </div>
+          {hud.equippedTitleName && (
+            <div
+              className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/85 border border-white/20 text-[11px] sm:text-xs font-extrabold whitespace-nowrap"
+              style={{ color: hud.equippedTitleColor }}
+              title={`Equipped Title: ${hud.equippedTitleName}`}
+            >
+              {hud.equippedTitleName}
+            </div>
+          )}
           {hud.save.platinumEmperor && (
             <div
               className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-gradient-to-r from-slate-200 via-sky-200 to-amber-200 text-slate-950 font-display text-[11px] sm:text-xs font-bold flex items-center gap-1 shadow whitespace-nowrap"
-              title="Platinum Emperor: 5× Coins · Boosted Luck · 24% Crate Drops · 15% Admin"
+              title="Platinum Emperor: 5× Coins · Boosted Luck · 24% Crate Drops · 15% Admin (Tester 25% with all 8 Divine Titles)"
             >
               <Crown className="w-3.5 h-3.5 text-amber-700" />
-              <span className="hidden md:inline">Emperor · 5×</span>
+              <span className="hidden md:inline">
+                {hud.testerUnlockedByDivine ? 'Tester · 25%' : `Emperor · ${hud.badgeCoinMult}×`}
+              </span>
             </div>
           )}
           <PWAInstallButton />
@@ -1295,6 +1383,22 @@ export default function App() {
             <Shield className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             <span className="hidden lg:inline">Upgrades [U]</span>
             <span className="hidden sm:inline lg:hidden">Shop</span>
+          </button>
+          <button
+            type="button"
+            data-testid="open-progression-btn"
+            onClick={() => engineRef.current?.openProgression()}
+            className="flex items-center gap-1 sm:gap-1.5 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-amber-500/95 hover:bg-amber-400 border border-amber-200/80 text-slate-950 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Quests, 100 Titles & Badges [J]"
+          >
+            <Trophy className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            <span className="sm:hidden">Quests</span>
+            <span className="hidden sm:inline">Quests [J]</span>
+            {hud.claimableQuestCount > 0 && (
+              <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                {hud.claimableQuestCount}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -1367,7 +1471,7 @@ export default function App() {
           >
             {hud.muted ? <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
           </button>
-          {hud.adminAuthorized && (hud.isSuperAdmin || hud.isCoOwner) && (
+          {hud.adminAuthorized && (hud.isSuperAdmin || hud.isCoOwner || hud.adminRole === 'admin') && (
             <button
               type="button"
               data-testid="open-live-tracker-btn"
@@ -1843,6 +1947,17 @@ export default function App() {
         />
       )}
 
+      {/* Quests, 100 Titles & Badges Modal */}
+      {hud?.progressionOpen && (
+        <ProgressionModal
+          hud={hud}
+          onClose={() => engineRef.current?.closeProgression()}
+          onClaimQuest={(period, questId) => engineRef.current?.claimQuest(period, questId)}
+          onEquipTitle={(titleId) => engineRef.current?.equipTitle(titleId)}
+          onBuyBadge={(badgeId) => engineRef.current?.buyBadge(badgeId)}
+        />
+      )}
+
       {/* Upgrades & Repair Shop Modal */}
       {hud && hud.shopOpen && (
         <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/55 p-2 sm:p-4">
@@ -2209,43 +2324,79 @@ export default function App() {
               </div>
             </div>
 
-            {/* Platinum Emperor Premium Badge Card (5 Billion Coins) */}
-            <div className="mt-4 rounded-xl bg-gradient-to-r from-slate-900 via-slate-800/95 to-slate-900 border-2 border-slate-200/45 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-lg">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Crown className="w-5 h-5 text-amber-300 shrink-0" />
-                  <h3 className="font-display text-xl font-bold text-slate-100">
-                    Platinum Emperor Badge
-                  </h3>
-                  <span className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-300/60 text-amber-200 text-[11px] font-bold uppercase font-mono-num">
-                    {hud.save.platinumEmperor ? 'ACTIVE EMPEROR' : '5,000,000,000 COINS'}
-                  </span>
+            {/* Platinum Emperor Premium Badge Card (5 Billion Coins + Requirements) */}
+            {(() => {
+              const platDef = getBadgeById('platinum_emperor');
+              const platCtx = {
+                coins: hud.save.coins,
+                armorLevel: hud.save.armorLevel,
+                damageLevel: hud.save.damageLevel,
+                gunLevel: hud.save.gunLevel,
+                skillLevel: hud.save.skillLevel,
+                bestDuelStreak: hud.save.bestDuelStreak,
+                uniqueSkinsOwned: new Set(hud.save.inventory.map((e) => e.skin)).size,
+                totalKnivesOwned: hud.save.inventory.length,
+                ownedAbilitiesCount: hud.save.ownedAbilities.length,
+                ownedCharactersCount: hud.save.ownedCharacters.length,
+                platinumEmperor: hud.save.platinumEmperor,
+                ownedBadges: hud.save.ownedBadges,
+                stats: hud.save.stats,
+              };
+              const platStatus = getBadgeStatus(platDef, hud.save.unlockedTitles, platCtx);
+              return (
+                <div className="mt-4 rounded-xl bg-gradient-to-r from-slate-900 via-slate-800/95 to-slate-900 border-2 border-slate-200/45 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-lg">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Crown className="w-5 h-5 text-amber-300 shrink-0" />
+                      <h3 className="font-display text-xl font-bold text-slate-100">
+                        Platinum Emperor Badge
+                      </h3>
+                      <span className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-300/60 text-amber-200 text-[11px] font-bold uppercase font-mono-num">
+                        {platStatus.owned ? 'ACTIVE EMPEROR' : '5B COINS + MILESTONES'}
+                      </span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                      Unlocks <span className="text-amber-300 font-bold">{PLATINUM_EMPEROR_COIN_MULT}× Coin Payouts</span>,{' '}
+                      <span className="text-sky-300 font-bold">Emperor Luck</span>,{' '}
+                      <span className="text-emerald-300 font-bold">24% Crate Drops</span>, and{' '}
+                      <span className="text-violet-300 font-bold">15% Admin</span> (or{' '}
+                      <span className="text-yellow-300 font-bold">Tester 25%</span> with all 8 Divine Titles!).
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Also requires: {platStatus.reqs.map((r) => `${r.met ? '✓' : '○'} ${r.label}`).join(' · ')}
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:items-end gap-2 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="buy-platinum-emperor-btn"
+                      disabled={platStatus.owned || !platStatus.requirementsMet || !platStatus.canAfford}
+                      onClick={() => engineRef.current?.buyPlatinumEmperor()}
+                      className={`px-4 py-2.5 rounded-xl font-display text-sm font-bold whitespace-nowrap transition-colors ${
+                        platStatus.owned
+                          ? 'bg-emerald-500/25 border border-emerald-300 text-emerald-200 cursor-default'
+                          : platStatus.requirementsMet && platStatus.canAfford
+                            ? 'bg-gradient-to-r from-slate-100 via-sky-200 to-amber-200 hover:brightness-110 text-slate-950 cursor-pointer'
+                            : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                      }`}
+                    >
+                      {platStatus.owned
+                        ? 'Emperor Unlocked ✓'
+                        : !platStatus.requirementsMet
+                          ? 'Meet Milestones First'
+                          : `Claim · ${PLATINUM_EMPEROR_COST.toLocaleString()}`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.openProgression()}
+                      className="text-[11px] font-bold text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                    >
+                      View all 6 Badges &amp; 100 Titles [J]
+                    </button>
+                  </div>
                 </div>
-                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  Unlocks <span className="text-amber-300 font-bold">{PLATINUM_EMPEROR_COIN_MULT}× Coin Payouts</span>,{' '}
-                  <span className="text-sky-300 font-bold">Emperor Chest &amp; Skill Luck</span>,{' '}
-                  <span className="text-emerald-300 font-bold">24% Crate Drop Rate (3×)</span>, and{' '}
-                  <span className="text-violet-300 font-bold">15% Emperor Perks (Coins &amp; Repair)</span>.
-                </p>
-              </div>
-              <button
-                type="button"
-                data-testid="buy-platinum-emperor-btn"
-                disabled={hud.save.platinumEmperor || hud.coins < PLATINUM_EMPEROR_COST}
-                onClick={() => engineRef.current?.buyPlatinumEmperor()}
-                className={`px-4 py-2.5 rounded-xl font-display text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
-                  hud.save.platinumEmperor
-                    ? 'bg-emerald-500/25 border border-emerald-300 text-emerald-200 cursor-default'
-                    : hud.coins >= PLATINUM_EMPEROR_COST
-                      ? 'bg-gradient-to-r from-slate-100 via-sky-200 to-amber-200 hover:brightness-110 text-slate-950 cursor-pointer'
-                      : 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                }`}
-              >
-                {hud.save.platinumEmperor
-                  ? 'Emperor Unlocked ✓'
-                  : `Claim Emperor · ${PLATINUM_EMPEROR_COST.toLocaleString()}`}
-              </button>
-            </div>
+              );
+            })()}
 
             <div className="pt-4 mt-4 border-t border-white/10 flex justify-end">
               <button
@@ -2740,8 +2891,8 @@ export default function App() {
                 </div>
               )}
 
-              {/* Owner (100%) & Co-Owner (99%): Live Playing Players, First-Person Vision & Anti-Cheat */}
-              {(hud.isSuperAdmin || hud.isCoOwner) && (
+              {/* Owner (100%), Co-Owner (99%) & Admin (75%): Live Playing Players & First-Person Vision */}
+              {(hud.isSuperAdmin || hud.isCoOwner || hud.adminRole === 'admin') && (
                 <div className="md:col-span-2 rounded-lg bg-slate-900 border border-emerald-400/40 p-4 flex flex-col gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -2842,7 +2993,7 @@ export default function App() {
                                 <Eye className="w-3.5 h-3.5" />
                                 <span>Watch Vision</span>
                               </button>
-                              {!isPlayerOwner && (
+                              {(hud.isSuperAdmin || hud.isCoOwner) && !isPlayerOwner && (
                                 <>
                                   <button
                                     type="button"
@@ -2933,10 +3084,15 @@ export default function App() {
                       </h3>
                       <span className="text-[11px] font-mono-num text-violet-200/80">
                         {isBackendUnavailableMode()
-                          ? 'Saved on this device (live server syncs across devices).'
-                          : 'Co-Owners cannot edit, demote, remove, or ban Owner or other Co-Owners.'}
+                          ? '⚠ Offline / local mode: bans & powers only save on this browser.'
+                          : 'Live server connected: bans & powers apply immediately to all players.'}
                       </span>
                     </div>
+                    {isBackendUnavailableMode() && (
+                      <div className="px-3 py-2 rounded-lg bg-amber-950/70 border border-amber-400/50 text-xs text-amber-100">
+                        Live server backend is unreachable from this URL. Any ban or admin grant saved right now only affects this browser—open the live server app URL so bans, powers, and live player vision sync to every player.
+                      </div>
+                    )}
                     {adminManageMsg && (
                       <div className="px-3 py-1.5 rounded bg-slate-950 border border-violet-400/30 text-xs text-violet-100">
                         {adminManageMsg}
@@ -3202,7 +3358,7 @@ export default function App() {
         guestAccount &&
         !isBanned &&
         hud &&
-        (hud.isSuperAdmin || hud.isCoOwner) && (
+        (hud.isSuperAdmin || hud.isCoOwner || hud.adminRole === 'admin') && (
           <LiveTrackerModal
             players={trackerPlayers}
             selectedKey={spectatedPlayerKey}
@@ -3234,7 +3390,7 @@ export default function App() {
                 } else if (action === 'clear_strikes') {
                   setAdminManageMsg(`Cleared anti-cheat strikes for ${player.username}.`);
                 } else {
-                  setAdminManageMsg(`Banned ${player.username} from Live Vision.`);
+                  setAdminManageMsg(`Banned ${player.username} — disconnected and blocked live!`);
                   if (spectatedPlayerKey === player.usernameKey) {
                     setSpectatedPlayerKey(null);
                   }
@@ -3248,6 +3404,7 @@ export default function App() {
             }}
             wsConnected={trackWsConnected}
             isLocalPreview={isLocalTrackerPreview}
+            canModerate={Boolean(hud.isSuperAdmin || hud.isCoOwner)}
             statusMessage={adminManageMsg}
           />
         )}

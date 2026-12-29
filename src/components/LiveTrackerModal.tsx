@@ -25,6 +25,7 @@ interface LiveTrackerModalProps {
   ) => Promise<void>;
   wsConnected: boolean;
   isLocalPreview: boolean;
+  canModerate: boolean;
   statusMessage?: string;
 }
 
@@ -87,6 +88,7 @@ export function LiveTrackerModal({
   onAction,
   wsConnected,
   isLocalPreview,
+  canModerate,
   statusMessage,
 }: LiveTrackerModalProps) {
   const [search, setSearch] = useState('');
@@ -563,8 +565,8 @@ export function LiveTrackerModal({
                   </div>
                 )}
 
-                {/* Moderation Controls */}
-                {activePlayer.role !== 'owner' && !isLocalPreview && (
+                {/* Moderation Controls (Owner & Co-Owner only) */}
+                {canModerate && activePlayer.role !== 'owner' && !isLocalPreview && (
                   <div className="flex flex-wrap justify-end gap-2 pt-1">
                     <button
                       type="button"

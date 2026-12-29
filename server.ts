@@ -19,6 +19,15 @@ import {
   type DifficultyId,
   type SaveData,
 } from './src/game/gameData';
+import {
+  BADGE_DEFS,
+  QUEST_DEFS,
+  TITLE_DEFS,
+  evaluateTitleProgress,
+  getBadgeStatus,
+  hasAllDivineTitles,
+  type ProgressionEvalContext,
+} from './src/game/progression';
 
 type AdminCommand =
   | 'coins'
@@ -479,6 +488,39 @@ function clearSessionCookie(res: Response, req: Request): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
+function buildServerProgressionCtx(save: SaveData): ProgressionEvalContext {
+  const uniqueSkins = new Set<number>();
+  for (const item of save.inventory) {
+    uniqueSkins.add(item.skin);
+  }
+  return {
+    coins: save.coins,
+    armorLevel: save.armorLevel,
+    damageLevel: save.damageLevel,
+    gunLevel: save.gunLevel,
+    skillLevel: save.skillLevel,
+    bestDuelStreak: save.bestDuelStreak,
+    uniqueSkinsOwned: uniqueSkins.size,
+    totalKnivesOwned: save.inventory.length,
+    ownedAbilitiesCount: save.ownedAbilities.length,
+    ownedCharactersCount: save.ownedCharacters.length,
+    platinumEmperor: save.platinumEmperor || save.ownedBadges.includes('platinum_emperor'),
+    ownedBadges: save.ownedBadges,
+    stats: save.stats,
+  };
+}
+
+function hasEarnedDivineTester(save: SaveData): boolean {
+  const ctx = buildServerProgressionCtx(save);
+  const hasPlat = save.platinumEmperor || save.ownedBadges.includes('platinum_emperor');
+  const allDivine = hasAllDivineTitles([], ctx, true);
+  if (hasPlat && allDivine) return true;
+  if (save.ownedBadges.includes('celestial_omnipotent') && allDivine && hasPlat) return true;
+  return false;
+}
+
+const TESTER_COMMANDS: AdminCommand[] = ['coins', 'crates', 'repair'];
+
 function computeAccess(usernameKey: string): AccessPayload {
   if (usernameKey === OWNER_KEY) {
     return {
@@ -503,8 +545,21 @@ function computeAccess(usernameKey: string): AccessPayload {
       permissions: [],
     };
   }
+  const acc = store.accounts[usernameKey];
+  const earnedTester = acc ? hasEarnedDivineTester(normalizeSaveData(acc.saveData)) : false;
   const grant = store.grants[usernameKey];
   if (!grant || grant.permissions.length === 0) {
+    if (earnedTester) {
+      return {
+        isAdmin: true,
+        isSuperAdmin: false,
+        isCoOwner: false,
+        role: 'helper',
+        isBanned: false,
+        banReason: '',
+        permissions: [...TESTER_COMMANDS],
+      };
+    }
     return {
       isAdmin: false,
       isSuperAdmin: false,
@@ -515,6 +570,10 @@ function computeAccess(usernameKey: string): AccessPayload {
       permissions: [],
     };
   }
+  const perms = new Set<AdminCommand>(grant.permissions);
+  if (earnedTester) {
+    for (const c of TESTER_COMMANDS) perms.add(c);
+  }
   return {
     isAdmin: true,
     isSuperAdmin: false,
@@ -522,7 +581,7 @@ function computeAccess(usernameKey: string): AccessPayload {
     role: grant.role,
     isBanned: false,
     banReason: '',
-    permissions: [...grant.permissions],
+    permissions: Array.from(perms),
   };
 }
 
@@ -579,9 +638,22 @@ function requireUnbanned(req: AuthenticatedRequest, res: Response, next: NextFun
   next();
 }
 
+function canViewPlayerVision(access: AccessPayload | undefined): boolean {
+  if (!access || access.isBanned) return false;
+  return access.isSuperAdmin || access.isCoOwner || access.role === 'admin';
+}
+
 function requireStaffManager(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   if (!req.authAccess || (!req.authAccess.isSuperAdmin && !req.authAccess.isCoOwner)) {
     res.status(403).json({ error: 'Only Owner or Co-Owner can manage roles or bans.' });
+    return;
+  }
+  next();
+}
+
+function requireVisionViewer(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  if (!canViewPlayerVision(req.authAccess)) {
+    res.status(403).json({ error: 'Only Owner, Co-Owner, or Admin can track live players and vision.' });
     return;
   }
   next();
@@ -728,6 +800,7 @@ async function startServer() {
 
     const raw = incoming as Record<string, unknown>;
     const normalized = normalizeSaveData(incoming);
+    const prevAccess = computeAccess(account.usernameKey);
 
     if (!access.isSuperAdmin) {
       const hasPerm = (cmd: AdminCommand) => access.permissions.includes(cmd);
@@ -743,14 +816,111 @@ async function startServer() {
         cheatReason = 'Invalid tampered save numbers (coins/medkits out of bounds)';
       }
 
-      if (!cheatReason && !hasPerm('unlockAll') && !prev.platinumEmperor && normalized.platinumEmperor) {
-        if (prev.coins < PLATINUM_EMPEROR_COST || prev.coins - normalized.coins < PLATINUM_EMPEROR_COST * 0.85) {
-          cheatReason = 'Unauthorized Platinum Emperor unlock without spending 5B coins';
+      // Compute legitimate quest claim bonuses from newly claimed quests this period
+      let questBonusCoins = 0;
+      let questBonusCrates = 0;
+      let questBonusSkillLevels = 0;
+      for (const period of ['daily', 'weekly', 'monthly'] as const) {
+        const prevBucket = prev.quests[period];
+        const nextBucket = normalized.quests[period];
+        const prevClaimed = prevBucket.periodKey === nextBucket.periodKey ? new Set(prevBucket.claimed) : new Set<string>();
+        for (const qid of nextBucket.claimed) {
+          if (prevClaimed.has(qid)) continue;
+          const qDef = QUEST_DEFS.find((q) => q.period === period && q.id === qid);
+          if (!qDef) continue;
+          const prog = nextBucket.progress[qDef.metric] ?? 0;
+          if (prog < qDef.target) {
+            cheatReason = `Unauthorized quest claim for "${qDef.title}" before completion`;
+            break;
+          }
+          questBonusCoins += qDef.reward.coins;
+          questBonusCrates += qDef.reward.crates.length;
+          questBonusSkillLevels += qDef.reward.skillLevels ?? 0;
+        }
+        if (cheatReason) break;
+      }
+
+      // Block absurd stat jumps used to spoof Divine titles or badges
+      if (!cheatReason && !hasPerm('unlockAll')) {
+        const killJump = normalized.stats.totalKills - prev.stats.totalKills;
+        const bossJump = normalized.stats.bossKills - prev.stats.bossKills;
+        const pvpJump = normalized.stats.pvpKills - prev.stats.pvpKills;
+        const waveJump = normalized.stats.wavesCleared - prev.stats.wavesCleared;
+        const highWaveJump = normalized.stats.highestWave - prev.stats.highestWave;
+        const crateOpenJump = normalized.stats.cratesOpened - prev.stats.cratesOpened;
+        const questClaimJump = normalized.stats.questsClaimed - prev.stats.questsClaimed;
+        if (
+          killJump > 500 ||
+          bossJump > 120 ||
+          pvpJump > 60 ||
+          waveJump > 25 ||
+          highWaveJump > 25 ||
+          crateOpenJump > 250 ||
+          questClaimJump > 18
+        ) {
+          cheatReason = 'Tampered progression stats jump detected';
+        }
+      }
+
+      // Validate newly added badges (including Platinum Emperor) for BOTH cost AND requirements
+      if (!cheatReason && !hasPerm('unlockAll')) {
+        const prevBadgeSet = new Set(prev.ownedBadges);
+        if (prev.platinumEmperor) prevBadgeSet.add('platinum_emperor');
+        const nextBadgeSet = new Set(normalized.ownedBadges);
+        if (normalized.platinumEmperor) nextBadgeSet.add('platinum_emperor');
+        let requiredSpend = 0;
+        const evalCtx = buildServerProgressionCtx({
+          ...normalized,
+          ownedBadges: prev.ownedBadges,
+          platinumEmperor: prev.platinumEmperor,
+        });
+
+        for (const badgeId of nextBadgeSet) {
+          if (prevBadgeSet.has(badgeId)) continue;
+          const badge = BADGE_DEFS.find((b) => b.id === badgeId);
+          if (!badge) continue;
+          const st = getBadgeStatus(badge, [], evalCtx);
+          if (!st.requirementsMet) {
+            cheatReason = `Unauthorized ${badge.name} badge unlock without meeting requirements`;
+            break;
+          }
+          // Note: Celestial Omnipotent requires Platinum Emperor; allow sequential purchase in same sync if both met
+          requiredSpend += badge.cost;
+        }
+        if (!cheatReason && requiredSpend > 0) {
+          const maxSpendable = prev.coins + questBonusCoins;
+          if (maxSpendable < requiredSpend || prev.coins + questBonusCoins - normalized.coins < requiredSpend * 0.85) {
+            cheatReason = 'Unauthorized badge unlock without spending required coins';
+          }
+        }
+      }
+
+      // Strip any forged titles that don't actually satisfy their requirements
+      if (!cheatReason && !hasPerm('unlockAll')) {
+        const titleCtx = buildServerProgressionCtx(normalized);
+        const prevTitleSet = new Set(prev.unlockedTitles);
+        const validTitles: string[] = [];
+        for (const tid of normalized.unlockedTitles) {
+          if (prevTitleSet.has(tid)) {
+            const def = TITLE_DEFS.find((t) => t.id === tid);
+            if (def && (def.tier !== 'divine' || evaluateTitleProgress(def, titleCtx).unlocked)) {
+              validTitles.push(tid);
+            }
+            continue;
+          }
+          const def = TITLE_DEFS.find((t) => t.id === tid);
+          if (def && evaluateTitleProgress(def, titleCtx).unlocked) {
+            validTitles.push(tid);
+          }
+        }
+        normalized.unlockedTitles = validTitles;
+        if (normalized.equippedTitle && !validTitles.includes(normalized.equippedTitle)) {
+          normalized.equippedTitle = '';
         }
       }
 
       if (!cheatReason && !hasPerm('coins') && !hasPerm('unlockAll')) {
-        const coinGain = normalized.coins - prev.coins;
+        const coinGain = normalized.coins - prev.coins - questBonusCoins;
         if (coinGain > 2_000_000_000 || (coinGain > 250_000_000 && coinGain > prev.coins * 25 + 25_000_000)) {
           cheatReason = `Unauthorized massive coin injection (+${coinGain.toLocaleString()})`;
         }
@@ -760,7 +930,7 @@ async function startServer() {
         const armorJump = normalized.armorLevel - prev.armorLevel;
         const dmgJump = normalized.damageLevel - prev.damageLevel;
         const gunJump = normalized.gunLevel - prev.gunLevel;
-        const skillJump = normalized.skillLevel - prev.skillLevel;
+        const skillJump = normalized.skillLevel - prev.skillLevel - questBonusSkillLevels;
 
         if ((armorJump >= 5 || dmgJump >= 5 || gunJump >= 5 || skillJump >= 5) && normalized.coins >= prev.coins) {
           cheatReason = 'Unauthorized upgrade level spike without spending coins';
@@ -776,7 +946,7 @@ async function startServer() {
       }
 
       if (!cheatReason && !hasPerm('crates') && !hasPerm('unlockAll')) {
-        const crateDelta = normalized.crates.length - prev.crates.length;
+        const crateDelta = normalized.crates.length - prev.crates.length - questBonusCrates;
         if (crateDelta > 15 && normalized.coins >= prev.coins - CHEST_DEFS[0].price * 5) {
           cheatReason = `Unauthorized bulk crate injection (+${crateDelta})`;
         }
@@ -804,7 +974,15 @@ async function startServer() {
     account.saveData = normalized;
     account.updatedAt = Date.now();
     schedulePersist();
-    res.json({ ok: true, save: normalized });
+    const nextAccess = computeAccess(account.usernameKey);
+    const accessChanged =
+      nextAccess.role !== prevAccess.role ||
+      nextAccess.isAdmin !== prevAccess.isAdmin ||
+      nextAccess.permissions.join(',') !== prevAccess.permissions.join(',');
+    if (accessChanged) {
+      notifyUserAccessChanged(account.usernameKey);
+    }
+    res.json({ ok: true, save: normalized, access: nextAccess });
   });
 
   function ingestPlayerTelemetry(
@@ -935,19 +1113,80 @@ async function startServer() {
     };
   }
 
+  function ensureLivePlayerEntry(
+    account: StoredAccount,
+    access: AccessPayload,
+    overrides?: Partial<Pick<LivePlayerTelemetry, 'mode' | 'status' | 'roomCode' | 'x' | 'y' | 'z' | 'yaw' | 'health' | 'kills'>>
+  ): LivePlayerTelemetry {
+    const now = Date.now();
+    const prev = livePlayers.get(account.usernameKey);
+    const saved = normalizeSaveData(account.saveData);
+    const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
+      ? 'owner'
+      : access.role !== 'none'
+        ? access.role
+        : saved.platinumEmperor
+          ? 'emperor'
+          : 'player';
+    const entry: LivePlayerTelemetry = {
+      usernameKey: account.usernameKey,
+      username: account.username,
+      role: resolvedRole,
+      mode: overrides?.mode ?? prev?.mode ?? 'lobby',
+      status: overrides?.status ?? prev?.status ?? ((overrides?.mode ?? prev?.mode ?? 'lobby') === 'lobby' ? 'lobby' : 'playing'),
+      roomCode: overrides?.roomCode ?? prev?.roomCode ?? '',
+      wave: prev?.wave ?? 0,
+      health: overrides?.health ?? prev?.health ?? 100,
+      armorHp: prev?.armorHp ?? saved.armorHp,
+      armorMax: prev?.armorMax ?? 100,
+      coins: saved.coins,
+      skillLevel: saved.skillLevel,
+      equippedKnife: prev?.equippedKnife ?? 'Steel Dagger',
+      equippedAbility: prev?.equippedAbility ?? (saved.equippedAbility || 'None'),
+      abilityEvoName: prev?.abilityEvoName ?? (saved.equippedAbility || 'None'),
+      x: overrides?.x ?? prev?.x ?? 0,
+      y: overrides?.y ?? prev?.y ?? 0,
+      z: overrides?.z ?? prev?.z ?? 12,
+      yaw: overrides?.yaw ?? prev?.yaw ?? 0,
+      pitch: prev?.pitch ?? 0,
+      kills: overrides?.kills ?? prev?.kills ?? 0,
+      platinumEmperor: saved.platinumEmperor,
+      frameDataUrl: prev?.frameDataUrl ?? '',
+      streamingVision: prev?.streamingVision ?? false,
+      strikes: store.antiCheat[account.usernameKey]?.strikes ?? prev?.strikes ?? 0,
+      lastFlag: store.antiCheat[account.usernameKey]?.lastReason ?? prev?.lastFlag ?? '',
+      updatedAt: now,
+    };
+    livePlayers.set(account.usernameKey, entry);
+    return entry;
+  }
+
   function serializeTrackedPlayers(): { players: LivePlayerTelemetry[]; antiCheatRecords: AntiCheatRecord[] } {
     const now = Date.now();
     const players: LivePlayerTelemetry[] = [];
     for (const [key, entry] of livePlayers.entries()) {
-      if (now - entry.updatedAt > 25_000) {
+      const hasOpenSocket = Boolean(
+        trackSockets.get(key)?.size &&
+          Array.from(trackSockets.get(key)!).some((s) => s.readyState === WebSocket.OPEN)
+      );
+      if (!hasOpenSocket && now - entry.updatedAt > 45_000) {
         livePlayers.delete(key);
         continue;
       }
       const acc = store.accounts[key];
       const ac = store.antiCheat[key];
       const saved = acc ? normalizeSaveData(acc.saveData) : null;
+      const access = computeAccess(key);
+      const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
+        ? 'owner'
+        : access.role !== 'none'
+          ? access.role
+          : saved?.platinumEmperor || entry.platinumEmperor
+            ? 'emperor'
+            : 'player';
       players.push({
         ...entry,
+        role: resolvedRole,
         coins: saved ? saved.coins : entry.coins,
         skillLevel: saved ? saved.skillLevel : entry.skillLevel,
         platinumEmperor: saved ? saved.platinumEmperor : entry.platinumEmperor,
@@ -976,7 +1215,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/admin/players', requireAuth, requireUnbanned, requireStaffManager, (_req, res) => {
+  app.get('/api/admin/players', requireAuth, requireUnbanned, requireVisionViewer, (_req, res) => {
     res.json(serializeTrackedPlayers());
   });
 
@@ -1036,7 +1275,8 @@ async function startServer() {
     delete store.grants[targetKey];
     livePlayers.delete(targetKey);
     disconnectBannedUser(targetKey);
-    schedulePersist();
+    flushStoreSync();
+    broadcastTrackRosterToWatchers();
     res.json({ ok: true });
   });
 
@@ -1060,6 +1300,10 @@ async function startServer() {
       res.status(400).json({ error: 'Owner already holds permanent 100% access.' });
       return;
     }
+    if (store.bans[targetKey]) {
+      res.status(400).json({ error: 'This player is currently banned. Unban them first before granting staff powers.' });
+      return;
+    }
     const caller = req.authAccount!;
     const callerIsOwner = req.authAccess!.isSuperAdmin;
     const requestedPerms = sanitizePermissions(req.body?.permissions);
@@ -1080,6 +1324,7 @@ async function startServer() {
       return;
     }
 
+    const accountExists = Boolean(store.accounts[targetKey]);
     const displayUser = store.accounts[targetKey]?.username ?? rawUser;
     const entry: StoredGrant = {
       usernameKey: targetKey,
@@ -1090,8 +1335,9 @@ async function startServer() {
       updatedAt: Date.now(),
     };
     store.grants[targetKey] = entry;
-    schedulePersist();
-    res.json({ grant: entry });
+    flushStoreSync();
+    notifyUserAccessChanged(targetKey);
+    res.json({ grant: entry, accountExists });
   });
 
   app.patch(
@@ -1121,7 +1367,8 @@ async function startServer() {
       existing.role = role;
       existing.permissions = perms;
       existing.updatedAt = Date.now();
-      schedulePersist();
+      flushStoreSync();
+      notifyUserAccessChanged(targetKey);
       res.json({ grant: existing });
     }
   );
@@ -1144,7 +1391,8 @@ async function startServer() {
         return;
       }
       delete store.grants[targetKey];
-      schedulePersist();
+      flushStoreSync();
+      notifyUserAccessChanged(targetKey);
       res.json({ ok: true });
     }
   );
@@ -1173,6 +1421,7 @@ async function startServer() {
       return;
     }
 
+    const accountExists = Boolean(store.accounts[targetKey]);
     const displayUser = store.accounts[targetKey]?.username ?? rawTarget;
     const entry: StoredBan = {
       banKey: targetKey,
@@ -1184,8 +1433,11 @@ async function startServer() {
     };
     store.bans[targetKey] = entry;
     delete store.grants[targetKey];
-    schedulePersist();
-    res.json({ ban: entry });
+    livePlayers.delete(targetKey);
+    disconnectBannedUser(targetKey);
+    flushStoreSync();
+    broadcastTrackRosterToWatchers();
+    res.json({ ban: entry, accountExists });
   });
 
   app.delete(
@@ -1196,7 +1448,8 @@ async function startServer() {
     (req: AuthenticatedRequest, res) => {
       const banKey = normalizeKey(String(req.params.banKey || ''));
       delete store.bans[banKey];
-      schedulePersist();
+      flushStoreSync();
+      notifyUserAccessChanged(banKey);
       res.json({ ok: true });
     }
   );
@@ -1438,7 +1691,7 @@ async function startServer() {
     const sockets = trackSockets.get(usernameKey);
     if (sockets) {
       for (const s of sockets) {
-        sendWsJson(s, 'track:banned', { banned: true });
+        sendWsJson(s, 'track:banned', { banned: true, reason: store.bans[usernameKey]?.reason || '' });
         try {
           s.close(1008, 'Account banned');
         } catch {
@@ -1447,12 +1700,48 @@ async function startServer() {
       }
       trackSockets.delete(usernameKey);
     }
+    for (const room of pvpRooms.values()) {
+      const pvpPl = room.players.get(usernameKey);
+      if (pvpPl) {
+        room.players.delete(usernameKey);
+        try {
+          pvpPl.ws.close(1008, 'Account banned');
+        } catch {
+          // Ignore close errors
+        }
+        broadcastPvpRoom(room, 'pvp:state', serializePvpState(room));
+      }
+    }
     for (const [watcherWs, state] of trackerWatchers.entries()) {
       if (state.uid === usernameKey) {
         trackerWatchers.delete(watcherWs);
       }
     }
     syncWatchStates();
+  }
+
+  function notifyUserAccessChanged(usernameKey: string): void {
+    const access = computeAccess(usernameKey);
+    const sockets = trackSockets.get(usernameKey);
+    if (sockets) {
+      for (const s of sockets) {
+        sendWsJson(s, 'track:access_update', access);
+      }
+    }
+    const live = livePlayers.get(usernameKey);
+    if (live) {
+      const acc = store.accounts[usernameKey];
+      const saved = acc ? normalizeSaveData(acc.saveData) : null;
+      live.role = access.isSuperAdmin
+        ? 'owner'
+        : access.role !== 'none'
+          ? access.role
+          : saved?.platinumEmperor || live.platinumEmperor
+            ? 'emperor'
+            : 'player';
+    }
+    syncWatchStates();
+    broadcastTrackRosterToWatchers();
   }
 
   function syncWatchStates(): void {
@@ -1463,7 +1752,7 @@ async function startServer() {
         continue;
       }
       const access = computeAccess(state.uid);
-      if (!access.isSuperAdmin && !access.isCoOwner) {
+      if (!canViewPlayerVision(access)) {
         trackerWatchers.delete(watcherWs);
         continue;
       }
@@ -1492,7 +1781,7 @@ async function startServer() {
         continue;
       }
       const access = computeAccess(state.uid);
-      if (!access.isSuperAdmin && !access.isCoOwner) {
+      if (!canViewPlayerVision(access)) {
         trackerWatchers.delete(watcherWs);
         continue;
       }
@@ -1771,7 +2060,19 @@ async function startServer() {
           ws,
         });
         activeRoom = room;
+        ensureLivePlayerEntry(account, computeAccess(uid), {
+          mode: 'pvp',
+          status: 'playing',
+          roomCode: room.roomCode,
+          x: Number((Math.sin(angle) * 32).toFixed(2)),
+          y: 0,
+          z: Number((-240 + Math.cos(angle) * 32).toFixed(2)),
+          yaw: Number(angle.toFixed(2)),
+          health: 100,
+          kills: prev?.kills ?? 0,
+        });
         broadcastPvpRoom(room, 'pvp:state', serializePvpState(room));
+        broadcastTrackRosterToWatchers();
         return;
       }
 
@@ -1788,6 +2089,17 @@ async function startServer() {
         self.y = Number(clampN(p.y, -2, 32, self.y).toFixed(2));
         self.z = Number(clampN(p.z, -288, -192, self.z).toFixed(2));
         self.yaw = Number(clampN(p.yaw, -100, 100, self.yaw).toFixed(2));
+        ensureLivePlayerEntry(account, computeAccess(uid), {
+          mode: 'pvp',
+          status: 'playing',
+          roomCode: activeRoom.roomCode,
+          x: self.x,
+          y: self.y,
+          z: self.z,
+          yaw: self.yaw,
+          health: self.health,
+          kills: self.kills,
+        });
         if (typeof p.characterName === 'string' && p.characterName.trim()) {
           self.characterName = p.characterName.trim().slice(0, 40);
         }
@@ -1911,7 +2223,11 @@ async function startServer() {
     }
     sockets.add(ws);
 
-    // Inform newly connected tab if an Owner/Co-Owner is already watching this player
+    // Seed live presence immediately so every connected player is visible right away
+    ensureLivePlayerEntry(account, computeAccess(uid));
+    broadcastTrackRosterToWatchers();
+
+    // Inform newly connected tab if an Owner/Co-Owner/Admin is already watching this player
     const isAlreadyWatched = playerWatchActive.get(uid) ?? false;
     sendWsJson(ws, 'track:watch_state', { active: isAlreadyWatched });
 
@@ -1961,13 +2277,13 @@ async function startServer() {
         }
         sendWsJson(ws, 'track:ack', { strikes: result.strikes, banned: false });
 
-        // Push live frame immediately to any Owner/Co-Owner watching this player
+        // Push live frame immediately to any Owner/Co-Owner/Admin watching this player
         if (trackerWatchers.size > 0) {
           const encoded = JSON.stringify({ type: 'track:player_update', payload: result.entry });
           for (const [watcherWs, wState] of trackerWatchers.entries()) {
             if (watcherWs.readyState !== WebSocket.OPEN) continue;
             const wAccess = computeAccess(wState.uid);
-            if (!wAccess.isSuperAdmin && !wAccess.isCoOwner) continue;
+            if (!canViewPlayerVision(wAccess)) continue;
             if (wState.targetKey === uid) {
               try {
                 watcherWs.send(encoded);
@@ -1982,8 +2298,8 @@ async function startServer() {
 
       if (msg.type === 'track:subscribe' || msg.type === 'track:watch') {
         const access = computeAccess(uid);
-        if (!access.isSuperAdmin && !access.isCoOwner) {
-          sendWsJson(ws, 'track:error', { error: 'Owner or Co-Owner access required.' });
+        if (!canViewPlayerVision(access)) {
+          sendWsJson(ws, 'track:error', { error: 'Owner, Co-Owner, or Admin access required.' });
           return;
         }
         const rawTarget = typeof p.targetKey === 'string' ? normalizeKey(p.targetKey) : '';
