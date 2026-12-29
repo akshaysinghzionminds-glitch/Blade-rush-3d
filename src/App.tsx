@@ -308,7 +308,7 @@ export default function App() {
       engineRef.current?.setAdminAccess(false, false, [], 'none', false);
       return;
     }
-    const fallbackAccess = initialAccessState ?? buildOfflineAccess(guestAccount.isOwner);
+    const fallbackAccess = initialAccessState ?? buildOfflineAccess(guestAccount.isOwner, guestAccount.usernameKey);
     const unsubAccess = subscribeMyAccess(guestAccount, async (access) => {
       setIsBanned(access.isBanned);
       setBanReason(access.banReason);
@@ -326,7 +326,7 @@ export default function App() {
         setRoomsOpen(false);
         engineRef.current?.syncRemotePlayers([], null);
       }
-      if ((access.isSuperAdmin || access.isCoOwner) && !isBackendUnavailableMode()) {
+      if (access.isSuperAdmin || access.isCoOwner) {
         try {
           const [grants, bans] = await Promise.all([listAdminGrants(), listBans()]);
           setAdminGrants(grants);
@@ -2738,7 +2738,9 @@ export default function App() {
                         Manage Staff Roles ({hud.isSuperAdmin ? `Owner: ${OWNER_USERNAME}` : 'Co-Owner 99% · Can add Tester & Admin'})
                       </h3>
                       <span className="text-[11px] font-mono-num text-violet-200/80">
-                        Co-Owners cannot edit, demote, remove, or ban Owner or other Co-Owners.
+                        {isBackendUnavailableMode()
+                          ? 'Saved on this device (live server syncs across devices).'
+                          : 'Co-Owners cannot edit, demote, remove, or ban Owner or other Co-Owners.'}
                       </span>
                     </div>
                     {adminManageMsg && (

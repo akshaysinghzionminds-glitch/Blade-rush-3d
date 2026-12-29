@@ -8,7 +8,7 @@ import {
   persistSave,
   type SaveData,
 } from './gameData';
-import type { AdminCommand, AdminRole } from './multiplayer';
+import type { AdminCommand, AdminGrantDoc, AdminRole, BanEntryDoc } from './multiplayer';
 
 export interface GuestAccount {
   username: string;
@@ -53,6 +53,8 @@ interface OfflineAccountRecord {
 const OFFLINE_ACCOUNTS_KEY = 'blade_arena_offline_accounts_v1';
 const OFFLINE_ACTIVE_KEY = 'blade_arena_offline_active_user_v1';
 const OFFLINE_DIRTY_PREFIX = 'blade_arena_offline_dirty_v1_';
+const OFFLINE_GRANTS_KEY = 'blade_arena_offline_grants_v1';
+const OFFLINE_BANS_KEY = 'blade_arena_offline_bans_v1';
 const OWNER_OFFLINE_SALT = 'abhi_owner67_v1';
 const OWNER_OFFLINE_HASH = '2016be54b52d9f174cd35fa095c3d9b72f4609a5be6d044c23af929e351f1edb';
 
@@ -62,11 +64,13 @@ let backendUnavailable = false;
 
 export class ApiRequestError extends Error {
   public readonly status?: number;
+  public readonly hasJsonError: boolean;
 
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, hasJsonError = false) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
+    this.hasJsonError = hasJsonError;
   }
 }
 
@@ -79,7 +83,70 @@ export function getInMemoryAuthToken(): string | null {
 }
 
 export function isBackendUnavailableMode(): boolean {
-  return backendUnavailable || (typeof navigator !== 'undefined' && !navigator.onLine);
+  return backendUnavailable || (typeof navigator !== 'undefined' && navigator.onLine === false);
+}
+
+export function markBackendUnavailable(): void {
+  backendUnavailable = true;
+}
+
+export function getActiveOfflineUsername(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const activeKey = localStorage.getItem(OFFLINE_ACTIVE_KEY);
+    if (!activeKey) return null;
+    const rec = readOfflineAccounts()[activeKey];
+    return rec?.username ?? activeKey;
+  } catch {
+    return null;
+  }
+}
+
+export function readOfflineGrants(): Record<string, AdminGrantDoc> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(OFFLINE_GRANTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, AdminGrantDoc>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeOfflineGrants(grants: Record<string, AdminGrantDoc>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(OFFLINE_GRANTS_KEY, JSON.stringify(grants));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readOfflineBans(): Record<string, BanEntryDoc> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(OFFLINE_BANS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, BanEntryDoc>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeOfflineBans(bans: Record<string, BanEntryDoc>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(OFFLINE_BANS_KEY, JSON.stringify(bans));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function resolveOfflineDisplayName(usernameKey: string, fallback: string): string {
+  const rec = readOfflineAccounts()[usernameKey];
+  return rec?.username ?? fallback;
 }
 
 function normalizeUserKey(value: string): string {
@@ -152,8 +219,9 @@ function rememberOfflineAccount(
   }
 }
 
-export function buildOfflineAccess(isOwner: boolean): GuestAccessState {
-  if (isOwner) {
+export function buildOfflineAccess(isOwner: boolean, usernameKey?: string): GuestAccessState {
+  const key = usernameKey ? normalizeUserKey(usernameKey) : '';
+  if (isOwner || key === OWNER_USERNAME_KEY) {
     return {
       isAdmin: true,
       isSuperAdmin: true,
@@ -163,6 +231,32 @@ export function buildOfflineAccess(isOwner: boolean): GuestAccessState {
       banReason: '',
       permissions: [],
     };
+  }
+  if (key) {
+    const ban = readOfflineBans()[key];
+    if (ban) {
+      return {
+        isAdmin: false,
+        isSuperAdmin: false,
+        isCoOwner: false,
+        role: 'none',
+        isBanned: true,
+        banReason: ban.reason || '',
+        permissions: [],
+      };
+    }
+    const grant = readOfflineGrants()[key];
+    if (grant && Array.isArray(grant.permissions) && grant.permissions.length > 0) {
+      return {
+        isAdmin: true,
+        isSuperAdmin: false,
+        isCoOwner: grant.role === 'co_owner',
+        role: grant.role,
+        isBanned: false,
+        banReason: '',
+        permissions: [...grant.permissions],
+      };
+    }
   }
   return {
     isAdmin: false,
@@ -175,13 +269,12 @@ export function buildOfflineAccess(isOwner: boolean): GuestAccessState {
   };
 }
 
-function isBackendUnavailableError(err: unknown): boolean {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
+export function isBackendUnavailableError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
   if (err instanceof TypeError) return true;
   if (err instanceof ApiRequestError) {
     if (
       err.status === 0 ||
-      err.status === 404 ||
       err.status === 405 ||
       err.status === 501 ||
       err.status === 502 ||
@@ -190,11 +283,13 @@ function isBackendUnavailableError(err: unknown): boolean {
     ) {
       return true;
     }
+    if (err.status === 404 && !err.hasJsonError) {
+      return true;
+    }
+    return false;
   }
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /failed to fetch|networkerror|load failed|offline|404|405|501|502|503|504|backend api unavailable/i.test(
-    msg
-  );
+  return /failed to fetch|networkerror|load failed|offline|backend api unavailable/i.test(msg);
 }
 
 export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -220,19 +315,31 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
     }
   }
   if (!res.ok) {
-    const msg =
-      body && typeof body === 'object' && 'error' in body && typeof (body as { error?: unknown }).error === 'string'
-        ? (body as { error: string }).error
-        : `Request failed (${res.status})`;
-    if ([404, 405, 501, 502, 503, 504].includes(res.status)) {
+    const hasJsonError = Boolean(
+      body &&
+        typeof body === 'object' &&
+        'error' in body &&
+        typeof (body as { error?: unknown }).error === 'string'
+    );
+    const msg = hasJsonError
+      ? (body as { error: string }).error
+      : `Request failed (${res.status})`;
+    if (
+      res.status === 405 ||
+      res.status === 501 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504 ||
+      (res.status === 404 && !hasJsonError)
+    ) {
       backendUnavailable = true;
     }
-    throw new ApiRequestError(msg, res.status);
+    throw new ApiRequestError(msg, res.status, hasJsonError);
   }
   if (!contentType.includes('application/json') || body === null) {
     // Static SPA host returned HTML (e.g. index.html fallback) instead of API JSON
     backendUnavailable = true;
-    throw new ApiRequestError('Backend API unavailable (404)', 404);
+    throw new ApiRequestError('Backend API unavailable (404)', 404, false);
   }
   backendUnavailable = false;
   return body as T;
@@ -279,7 +386,7 @@ export async function fetchCurrentSession(): Promise<GuestAuthSession | null> {
           isOwner: rec.isOwner,
           createdAt: rec.createdAt,
         },
-        access: buildOfflineAccess(rec.isOwner),
+        access: buildOfflineAccess(rec.isOwner, rec.usernameKey),
         save: loadSave(rec.usernameKey),
         offline: true,
       };
@@ -328,7 +435,7 @@ export async function registerGuestAccount(username: string, password: string): 
         isOwner: false,
         createdAt: Date.now(),
       },
-      access: buildOfflineAccess(false),
+      access: buildOfflineAccess(false, key),
       save: starter,
       offline: true,
     };
@@ -374,7 +481,7 @@ export async function loginGuestAccount(username: string, password: string): Pro
           isOwner: rec.isOwner,
           createdAt: rec.createdAt,
         },
-        access: buildOfflineAccess(rec.isOwner),
+        access: buildOfflineAccess(rec.isOwner, rec.usernameKey),
         save: loadSave(rec.usernameKey),
         offline: true,
       };
@@ -393,7 +500,7 @@ export async function loginGuestAccount(username: string, password: string): Pro
           isOwner: true,
           createdAt: Date.now(),
         },
-        access: buildOfflineAccess(true),
+        access: buildOfflineAccess(true, OWNER_USERNAME_KEY),
         save: loadSave(OWNER_USERNAME_KEY),
         offline: true,
       };

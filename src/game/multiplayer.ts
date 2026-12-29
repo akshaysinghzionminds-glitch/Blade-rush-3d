@@ -1,8 +1,16 @@
-import { OWNER_USERNAME_KEY, type DifficultyId } from './gameData';
+import { OWNER_USERNAME, OWNER_USERNAME_KEY, normalizeUsernameKey, type DifficultyId } from './gameData';
 import {
   apiFetch,
+  getActiveOfflineUsername,
   getInMemoryAuthToken,
+  isBackendUnavailableError,
   isBackendUnavailableMode,
+  markBackendUnavailable,
+  readOfflineBans,
+  readOfflineGrants,
+  resolveOfflineDisplayName,
+  writeOfflineBans,
+  writeOfflineGrants,
   type GuestAccount,
 } from './guestAuth';
 
@@ -190,18 +198,171 @@ export function subscribeMyAccess(
   };
 }
 
-export async function listAdminGrants(): Promise<AdminGrantDoc[]> {
-  const res = await apiFetch<{ grants: AdminGrantDoc[] }>('/api/admin/grants');
-  return (res.grants || []).map((g) => {
+const USERNAME_RE = /^[a-zA-Z0-9_]{3,24}$/;
+
+function listOfflineGrantsNormalized(): AdminGrantDoc[] {
+  return Object.values(readOfflineGrants()).map((g) => {
     const permissions = sanitizePermissions(g.permissions);
     return {
       usernameKey: String(g.usernameKey),
       username: String(g.username),
       role: inferRoleFromPermissions(permissions, g.role),
       permissions,
-      grantedBy: String(g.grantedBy ?? ''),
+      grantedBy: String(g.grantedBy ?? OWNER_USERNAME),
     };
   });
+}
+
+function saveOfflineGrant(
+  username: string,
+  permissions: AdminCommand[],
+  role?: AdminRole
+): AdminGrantDoc {
+  const clean = username.trim();
+  if (!USERNAME_RE.test(clean)) {
+    throw new Error('Enter a valid guest username (3–24 letters, numbers, or _).');
+  }
+  const targetKey = normalizeUsernameKey(clean);
+  if (targetKey === OWNER_USERNAME_KEY) {
+    throw new Error('Owner already holds permanent 100% access.');
+  }
+  const cleanPerms = sanitizePermissions(permissions);
+  const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
+  const finalPerms =
+    cleanPerms.length > 0 ? cleanPerms : [...ADMIN_ROLE_PRESETS[resolvedRole].permissions];
+  const activeUser = getActiveOfflineUsername() || OWNER_USERNAME;
+  const callerKey = normalizeUsernameKey(activeUser);
+  const callerIsOwner = callerKey === OWNER_USERNAME_KEY;
+  const grants = readOfflineGrants();
+  const existing = grants[targetKey];
+
+  if (!callerIsOwner && resolvedRole === 'co_owner') {
+    throw new Error('Only the Owner can grant Co-Owner (99%) access.');
+  }
+  if (!callerIsOwner && targetKey === callerKey) {
+    throw new Error('You cannot modify your own Co-Owner grant.');
+  }
+  if (!callerIsOwner && existing?.role === 'co_owner') {
+    throw new Error('Only the Owner can modify or remove a Co-Owner.');
+  }
+
+  const entry: AdminGrantDoc = {
+    usernameKey: targetKey,
+    username: resolveOfflineDisplayName(targetKey, clean),
+    role: resolvedRole,
+    permissions: finalPerms,
+    grantedBy: activeUser,
+  };
+  grants[targetKey] = entry;
+  writeOfflineGrants(grants);
+  return entry;
+}
+
+function updateOfflineGrant(
+  usernameKey: string,
+  permissions: AdminCommand[],
+  role?: AdminRole
+): AdminCommand[] {
+  const targetKey = normalizeUsernameKey(usernameKey);
+  const grants = readOfflineGrants();
+  const existing = grants[targetKey];
+  if (!existing) {
+    throw new Error('Staff grant not found.');
+  }
+  const activeUser = getActiveOfflineUsername() || OWNER_USERNAME;
+  const callerKey = normalizeUsernameKey(activeUser);
+  const callerIsOwner = callerKey === OWNER_USERNAME_KEY;
+  if (!callerIsOwner && (existing.role === 'co_owner' || targetKey === callerKey)) {
+    throw new Error('Only the Owner can modify a Co-Owner.');
+  }
+  const cleanPerms = sanitizePermissions(permissions);
+  const resolvedRole = inferRoleFromPermissions(cleanPerms, role ?? existing.role);
+  if (!callerIsOwner && resolvedRole === 'co_owner') {
+    throw new Error('Only the Owner can promote to Co-Owner.');
+  }
+  grants[targetKey] = {
+    ...existing,
+    role: resolvedRole,
+    permissions: cleanPerms,
+  };
+  writeOfflineGrants(grants);
+  return cleanPerms;
+}
+
+function revokeOfflineGrant(usernameKey: string): void {
+  const targetKey = normalizeUsernameKey(usernameKey);
+  const grants = readOfflineGrants();
+  const existing = grants[targetKey];
+  if (!existing) return;
+  const activeUser = getActiveOfflineUsername() || OWNER_USERNAME;
+  const callerIsOwner = normalizeUsernameKey(activeUser) === OWNER_USERNAME_KEY;
+  if (!callerIsOwner && existing.role === 'co_owner') {
+    throw new Error('Only the Owner can remove a Co-Owner.');
+  }
+  delete grants[targetKey];
+  writeOfflineGrants(grants);
+}
+
+function saveOfflineBan(rawTarget: string, rawReason = ''): BanEntryDoc {
+  const clean = rawTarget.trim();
+  const reason = rawReason.trim().slice(0, 160);
+  const targetKey = normalizeUsernameKey(clean);
+  if (targetKey.length < 3 || targetKey.length > 32) {
+    throw new Error('Enter a valid guest username to ban.');
+  }
+  const activeUser = getActiveOfflineUsername() || OWNER_USERNAME;
+  const callerKey = normalizeUsernameKey(activeUser);
+  const callerIsOwner = callerKey === OWNER_USERNAME_KEY;
+  if (targetKey === OWNER_USERNAME_KEY || targetKey === callerKey) {
+    throw new Error('You cannot ban the Owner or yourself.');
+  }
+  const grants = readOfflineGrants();
+  if (!callerIsOwner && grants[targetKey]?.role === 'co_owner') {
+    throw new Error('Only the Owner can ban a Co-Owner.');
+  }
+  const bans = readOfflineBans();
+  const entry: BanEntryDoc = {
+    banKey: targetKey,
+    targetType: 'username',
+    targetValue: resolveOfflineDisplayName(targetKey, clean),
+    reason,
+    bannedBy: activeUser,
+  };
+  bans[targetKey] = entry;
+  writeOfflineBans(bans);
+  delete grants[targetKey];
+  writeOfflineGrants(grants);
+  return entry;
+}
+
+function removeOfflineBan(banKey: string): void {
+  const key = normalizeUsernameKey(banKey);
+  const bans = readOfflineBans();
+  delete bans[key];
+  writeOfflineBans(bans);
+}
+
+export async function listAdminGrants(): Promise<AdminGrantDoc[]> {
+  if (isBackendUnavailableMode()) {
+    return listOfflineGrantsNormalized();
+  }
+  try {
+    const res = await apiFetch<{ grants: AdminGrantDoc[] }>('/api/admin/grants');
+    return (res.grants || []).map((g) => {
+      const permissions = sanitizePermissions(g.permissions);
+      return {
+        usernameKey: String(g.usernameKey),
+        username: String(g.username),
+        role: inferRoleFromPermissions(permissions, g.role),
+        permissions,
+        grantedBy: String(g.grantedBy ?? ''),
+      };
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    return listOfflineGrantsNormalized();
+  }
 }
 
 export async function grantAdminByUsername(
@@ -212,15 +373,24 @@ export async function grantAdminByUsername(
   const clean = username.trim();
   const cleanPerms = sanitizePermissions(permissions);
   const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
-  const res = await apiFetch<{ grant: AdminGrantDoc }>('/api/admin/grants', {
-    method: 'POST',
-    body: JSON.stringify({
-      username: clean,
-      permissions: cleanPerms,
-      role: resolvedRole,
-    }),
-  });
-  return res.grant;
+  if (isBackendUnavailableMode()) {
+    return saveOfflineGrant(clean, cleanPerms, resolvedRole);
+  }
+  try {
+    const res = await apiFetch<{ grant: AdminGrantDoc }>('/api/admin/grants', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: clean,
+        permissions: cleanPerms,
+        role: resolvedRole,
+      }),
+    });
+    return res.grant;
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    return saveOfflineGrant(clean, cleanPerms, resolvedRole);
+  }
 }
 
 export async function updateAdminPermissions(
@@ -230,39 +400,86 @@ export async function updateAdminPermissions(
 ): Promise<AdminCommand[]> {
   const cleanPerms = sanitizePermissions(permissions);
   const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
-  const res = await apiFetch<{ grant: AdminGrantDoc }>(
-    `/api/admin/grants/${encodeURIComponent(usernameKey)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify({ permissions: cleanPerms, role: resolvedRole }),
-    }
-  );
-  return sanitizePermissions(res.grant.permissions);
+  if (isBackendUnavailableMode()) {
+    return updateOfflineGrant(usernameKey, cleanPerms, resolvedRole);
+  }
+  try {
+    const res = await apiFetch<{ grant: AdminGrantDoc }>(
+      `/api/admin/grants/${encodeURIComponent(usernameKey)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ permissions: cleanPerms, role: resolvedRole }),
+      }
+    );
+    return sanitizePermissions(res.grant.permissions);
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    return updateOfflineGrant(usernameKey, cleanPerms, resolvedRole);
+  }
 }
 
 export async function revokeAdminByKey(usernameKey: string): Promise<void> {
-  await apiFetch<{ ok: boolean }>(`/api/admin/grants/${encodeURIComponent(usernameKey)}`, {
-    method: 'DELETE',
-  });
+  if (isBackendUnavailableMode()) {
+    revokeOfflineGrant(usernameKey);
+    return;
+  }
+  try {
+    await apiFetch<{ ok: boolean }>(`/api/admin/grants/${encodeURIComponent(usernameKey)}`, {
+      method: 'DELETE',
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    revokeOfflineGrant(usernameKey);
+  }
 }
 
 export async function listBans(): Promise<BanEntryDoc[]> {
-  const res = await apiFetch<{ bans: BanEntryDoc[] }>('/api/admin/bans');
-  return res.bans || [];
+  if (isBackendUnavailableMode()) {
+    return Object.values(readOfflineBans());
+  }
+  try {
+    const res = await apiFetch<{ bans: BanEntryDoc[] }>('/api/admin/bans');
+    return res.bans || [];
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    return Object.values(readOfflineBans());
+  }
 }
 
 export async function banTargetId(rawTarget: string, rawReason = ''): Promise<BanEntryDoc> {
-  const res = await apiFetch<{ ban: BanEntryDoc }>('/api/admin/bans', {
-    method: 'POST',
-    body: JSON.stringify({ target: rawTarget.trim(), reason: rawReason.trim() }),
-  });
-  return res.ban;
+  if (isBackendUnavailableMode()) {
+    return saveOfflineBan(rawTarget, rawReason);
+  }
+  try {
+    const res = await apiFetch<{ ban: BanEntryDoc }>('/api/admin/bans', {
+      method: 'POST',
+      body: JSON.stringify({ target: rawTarget.trim(), reason: rawReason.trim() }),
+    });
+    return res.ban;
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    return saveOfflineBan(rawTarget, rawReason);
+  }
 }
 
 export async function unbanByKey(banKey: string): Promise<void> {
-  await apiFetch<{ ok: boolean }>(`/api/admin/bans/${encodeURIComponent(banKey)}`, {
-    method: 'DELETE',
-  });
+  if (isBackendUnavailableMode()) {
+    removeOfflineBan(banKey);
+    return;
+  }
+  try {
+    await apiFetch<{ ok: boolean }>(`/api/admin/bans/${encodeURIComponent(banKey)}`, {
+      method: 'DELETE',
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    markBackendUnavailable();
+    removeOfflineBan(banKey);
+  }
 }
 
 export interface AntiCheatEvent {
