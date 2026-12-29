@@ -503,6 +503,8 @@ export interface LivePlayerTelemetry {
   username: string;
   role: AdminRole | 'owner' | 'emperor' | 'player';
   mode: string;
+  status: 'playing' | 'lobby' | 'paused';
+  roomCode: string;
   wave: number;
   health: number;
   armorHp: number;
@@ -516,16 +518,20 @@ export interface LivePlayerTelemetry {
   y: number;
   z: number;
   yaw: number;
+  pitch: number;
   kills: number;
   platinumEmperor: boolean;
   frameDataUrl: string;
+  streamingVision: boolean;
   strikes: number;
   lastFlag: string;
   updatedAt: number;
 }
 
-export async function sendPlayerHeartbeat(payload: {
+export interface PlayerHeartbeatPayload {
   mode: string;
+  status?: 'playing' | 'lobby' | 'paused';
+  roomCode?: string;
   wave: number;
   health: number;
   armorHp: number;
@@ -539,11 +545,16 @@ export async function sendPlayerHeartbeat(payload: {
   y: number;
   z: number;
   yaw: number;
+  pitch?: number;
   kills: number;
   platinumEmperor: boolean;
   frameDataUrl: string;
   tamperFlags: string[];
-}): Promise<{ ok: boolean; strikes: number; banned: boolean } | null> {
+}
+
+export async function sendPlayerHeartbeat(
+  payload: PlayerHeartbeatPayload
+): Promise<{ ok: boolean; strikes: number; banned: boolean } | null> {
   if (isBackendUnavailableMode()) return null;
   try {
     return await apiFetch<{ ok: boolean; strikes: number; banned: boolean }>('/api/telemetry/heartbeat', {
@@ -857,4 +868,171 @@ export class PvpRealtimeClient {
     this.handlers.onConnectionChange?.(false);
   }
 }
+
+export interface PlayerTrackingHandlers {
+  onConnectionChange?: (connected: boolean) => void;
+  onWatchState?: (active: boolean) => void;
+  onPlayersSnapshot?: (data: {
+    players: LivePlayerTelemetry[];
+    antiCheatRecords: AntiCheatRecord[];
+  }) => void;
+  onPlayerUpdate?: (player: LivePlayerTelemetry) => void;
+  onBanned?: () => void;
+}
+
+export class PlayerTrackingRealtimeClient {
+  private ws: WebSocket | null = null;
+  private handlers: PlayerTrackingHandlers;
+  private closedManually = false;
+  private reconnectTimer: number | null = null;
+  private subscribed = false;
+  private watchedTargetKey: string | null = null;
+  private isConnected = false;
+
+  constructor(handlers: PlayerTrackingHandlers) {
+    this.handlers = handlers;
+  }
+
+  public get connected(): boolean {
+    return this.isConnected;
+  }
+
+  public connect(): void {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    this.closedManually = false;
+    this.clearReconnect();
+
+    if (
+      typeof window === 'undefined' ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      isBackendUnavailableMode()
+    ) {
+      this.isConnected = false;
+      this.handlers.onConnectionChange?.(false);
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const token = getInMemoryAuthToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    const url = `${proto}//${window.location.host}/ws/track${qs}`;
+
+    try {
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.closedManually) {
+          ws.close();
+          return;
+        }
+        this.isConnected = true;
+        this.handlers.onConnectionChange?.(true);
+        if (this.subscribed) {
+          this.send('track:watch', { targetKey: this.watchedTargetKey ?? '' });
+        }
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data || '{}')) as { type?: string; payload?: unknown };
+          if (msg.type === 'track:watch_state' && msg.payload) {
+            const p = msg.payload as { active?: boolean };
+            this.handlers.onWatchState?.(Boolean(p.active));
+          } else if (msg.type === 'track:players' && msg.payload) {
+            this.handlers.onPlayersSnapshot?.(
+              msg.payload as { players: LivePlayerTelemetry[]; antiCheatRecords: AntiCheatRecord[] }
+            );
+          } else if (msg.type === 'track:player_update' && msg.payload) {
+            this.handlers.onPlayerUpdate?.(msg.payload as LivePlayerTelemetry);
+          } else if (msg.type === 'track:banned') {
+            this.handlers.onBanned?.();
+          }
+        } catch {
+          // Ignore malformed WS message
+        }
+      };
+
+      ws.onclose = () => {
+        this.isConnected = false;
+        this.ws = null;
+        this.handlers.onConnectionChange?.(false);
+        this.handlers.onWatchState?.(false);
+        if (!this.closedManually && !isBackendUnavailableMode()) {
+          this.scheduleReconnect();
+        }
+      };
+
+      ws.onerror = () => {
+        this.isConnected = false;
+        this.handlers.onConnectionChange?.(false);
+      };
+    } catch {
+      this.isConnected = false;
+      this.handlers.onConnectionChange?.(false);
+      this.scheduleReconnect();
+    }
+  }
+
+  public sendHeartbeat(payload: PlayerHeartbeatPayload): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.send('track:heartbeat', payload);
+    return true;
+  }
+
+  public setSubscription(subscribed: boolean, targetKey: string | null): void {
+    this.subscribed = subscribed;
+    this.watchedTargetKey = targetKey;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (subscribed) {
+      this.send('track:watch', { targetKey: targetKey ?? '' });
+    } else {
+      this.send('track:unsubscribe', {});
+    }
+  }
+
+  private send(type: string, payload: unknown): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ type, payload }));
+    } catch {
+      // Ignore send errors on closing sockets
+    }
+  }
+
+  private scheduleReconnect(): void {
+    this.clearReconnect();
+    if (typeof window === 'undefined') return;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, 2500);
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  public disconnect(): void {
+    this.closedManually = true;
+    this.clearReconnect();
+    this.isConnected = false;
+    this.handlers.onWatchState?.(false);
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.ws = null;
+    }
+    this.handlers.onConnectionChange?.(false);
+  }
+}
+
 

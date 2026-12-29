@@ -117,6 +117,8 @@ interface LivePlayerTelemetry {
   username: string;
   role: AdminRole | 'owner' | 'emperor' | 'player';
   mode: string;
+  status: 'playing' | 'lobby' | 'paused';
+  roomCode: string;
   wave: number;
   health: number;
   armorHp: number;
@@ -130,9 +132,11 @@ interface LivePlayerTelemetry {
   y: number;
   z: number;
   yaw: number;
+  pitch: number;
   kills: number;
   platinumEmperor: boolean;
   frameDataUrl: string;
+  streamingVision: boolean;
   strikes: number;
   lastFlag: string;
   updatedAt: number;
@@ -803,36 +807,46 @@ async function startServer() {
     res.json({ ok: true, save: normalized });
   });
 
-  // --- Live Telemetry, First-Person Vision & Anti-Cheat ---
-  app.post('/api/telemetry/heartbeat', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const account = req.authAccount!;
-    const access = req.authAccess!;
+  function ingestPlayerTelemetry(
+    account: StoredAccount,
+    access: AccessPayload,
+    body: Record<string, unknown>,
+    streamingVision = false
+  ): { entry: LivePlayerTelemetry; strikes: number; banned: boolean } {
     const now = Date.now();
-
     const clampNum = (v: unknown, min: number, max: number, fallback: number) => {
       const n = Number(v);
       return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
     };
 
-    const mode = String(req.body?.mode || 'lobby').slice(0, 24);
-    const wave = Math.round(clampNum(req.body?.wave, 0, 1_000_000, 0));
-    const rawHealth = Number(req.body?.health);
-    const health = Math.round(clampNum(req.body?.health, 0, 1000, 100));
-    const armorHp = Math.round(clampNum(req.body?.armorHp, 0, 50_000_000, 0));
-    const armorMax = Math.round(clampNum(req.body?.armorMax, 0, 50_000_000, 0));
-    const x = Number(clampNum(req.body?.x, -260, 260, 0).toFixed(2));
-    const y = Number(clampNum(req.body?.y, -20, 120, 0).toFixed(2));
-    const z = Number(clampNum(req.body?.z, -350, 260, 12).toFixed(2));
-    const yaw = Number(clampNum(req.body?.yaw, -999, 999, 0).toFixed(2));
-    const kills = Math.round(clampNum(req.body?.kills, 0, 10_000_000, 0));
-    const equippedKnife = String(req.body?.equippedKnife || 'Steel Dagger').slice(0, 60);
-    const equippedAbility = String(req.body?.equippedAbility || 'None').slice(0, 40);
-    const abilityEvoName = String(req.body?.abilityEvoName || 'None').slice(0, 60);
+    const mode = String(body?.mode || 'lobby').trim().slice(0, 24) || 'lobby';
+    const rawStatus = String(body?.status || '').trim();
+    const status: LivePlayerTelemetry['status'] =
+      rawStatus === 'playing' || rawStatus === 'paused' || rawStatus === 'lobby'
+        ? rawStatus
+        : mode === 'lobby'
+          ? 'lobby'
+          : 'playing';
+    const roomCode = String(body?.roomCode || '').trim().toUpperCase().slice(0, 16);
+    const wave = Math.round(clampNum(body?.wave, 0, 1_000_000, 0));
+    const rawHealth = Number(body?.health);
+    const health = Math.round(clampNum(body?.health, 0, 1000, 100));
+    const armorHp = Math.round(clampNum(body?.armorHp, 0, 50_000_000, 0));
+    const armorMax = Math.round(clampNum(body?.armorMax, 0, 50_000_000, 0));
+    const x = Number(clampNum(body?.x, -260, 260, 0).toFixed(2));
+    const y = Number(clampNum(body?.y, -20, 120, 0).toFixed(2));
+    const z = Number(clampNum(body?.z, -350, 260, 12).toFixed(2));
+    const yaw = Number(clampNum(body?.yaw, -999, 999, 0).toFixed(2));
+    const pitch = Number(clampNum(body?.pitch, -1.6, 1.6, 0).toFixed(2));
+    const kills = Math.round(clampNum(body?.kills, 0, 10_000_000, 0));
+    const equippedKnife = String(body?.equippedKnife || 'Steel Dagger').slice(0, 60);
+    const equippedAbility = String(body?.equippedAbility || 'None').slice(0, 40);
+    const abilityEvoName = String(body?.abilityEvoName || 'None').slice(0, 60);
 
-    const rawFrame = typeof req.body?.frameDataUrl === 'string' ? req.body.frameDataUrl : '';
+    const rawFrame = typeof body?.frameDataUrl === 'string' ? body.frameDataUrl : '';
     const validFrame =
       rawFrame.length > 0 &&
-      rawFrame.length <= 65_536 &&
+      rawFrame.length <= 120_000 &&
       /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(rawFrame)
         ? rawFrame
         : '';
@@ -842,8 +856,8 @@ async function startServer() {
       if (Number.isFinite(rawHealth) && (rawHealth > 105 || rawHealth < -5)) {
         recordAntiCheatStrike(account, `God-mode / invalid HP detected (${Math.round(rawHealth)} HP)`, 'critical');
       }
-      if (Array.isArray(req.body?.tamperFlags)) {
-        for (const flag of req.body.tamperFlags.slice(0, 3)) {
+      if (Array.isArray(body?.tamperFlags)) {
+        for (const flag of body.tamperFlags.slice(0, 3)) {
           const cleanFlag = String(flag || '').trim().slice(0, 48);
           if (cleanFlag) {
             recordAntiCheatStrike(
@@ -854,12 +868,13 @@ async function startServer() {
           }
         }
       }
-      if (prevLive && prevLive.mode === mode && mode !== 'lobby') {
+      if (prevLive && prevLive.mode === mode && mode !== 'lobby' && prevLive.roomCode === roomCode) {
         const dtSec = Math.max(0.2, (now - prevLive.updatedAt) / 1000);
         const duelWarp =
           (prevLive.z > -140 && z < -160) ||
           (prevLive.z < -160 && z > -140);
-        if (!duelWarp) {
+        const pvpRespawn = mode === 'pvp' && health >= 95 && prevLive.health < 50;
+        if (!duelWarp && !pvpRespawn) {
           const dist = Math.hypot(x - prevLive.x, z - prevLive.z);
           if (dist > Math.max(52, dtSec * 52)) {
             recordAntiCheatStrike(
@@ -882,11 +897,13 @@ async function startServer() {
           ? 'emperor'
           : 'player';
 
-    livePlayers.set(account.usernameKey, {
+    const entry: LivePlayerTelemetry = {
       usernameKey: account.usernameKey,
       username: account.username,
       role: resolvedRole,
       mode,
+      status,
+      roomCode,
       wave,
       health,
       armorHp,
@@ -900,22 +917,25 @@ async function startServer() {
       y,
       z,
       yaw,
+      pitch,
       kills,
       platinumEmperor: saved.platinumEmperor,
       frameDataUrl: validFrame || prevLive?.frameDataUrl || '',
+      streamingVision: streamingVision || Boolean(prevLive?.streamingVision && now - prevLive.updatedAt < 4000),
       strikes: ac?.strikes ?? 0,
       lastFlag: ac?.lastReason ?? '',
       updatedAt: now,
-    });
+    };
+    livePlayers.set(account.usernameKey, entry);
 
-    res.json({
-      ok: true,
+    return {
+      entry,
       strikes: ac?.strikes ?? 0,
       banned: Boolean(store.bans[account.usernameKey]),
-    });
-  });
+    };
+  }
 
-  app.get('/api/admin/players', requireAuth, requireUnbanned, requireStaffManager, (_req, res) => {
+  function serializeTrackedPlayers(): { players: LivePlayerTelemetry[]; antiCheatRecords: AntiCheatRecord[] } {
     const now = Date.now();
     const players: LivePlayerTelemetry[] = [];
     for (const [key, entry] of livePlayers.entries()) {
@@ -939,7 +959,25 @@ async function startServer() {
     const antiCheatRecords = Object.values(store.antiCheat)
       .sort((a, b) => b.lastDetectedAt - a.lastDetectedAt)
       .slice(0, 50);
-    res.json({ players, antiCheatRecords });
+    return { players, antiCheatRecords };
+  }
+
+  // --- Live Telemetry, First-Person Vision & Anti-Cheat ---
+  app.post('/api/telemetry/heartbeat', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const result = ingestPlayerTelemetry(
+      req.authAccount!,
+      req.authAccess!,
+      (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>
+    );
+    res.json({
+      ok: true,
+      strikes: result.strikes,
+      banned: result.banned,
+    });
+  });
+
+  app.get('/api/admin/players', requireAuth, requireUnbanned, requireStaffManager, (_req, res) => {
+    res.json(serializeTrackedPlayers());
   });
 
   app.post('/api/admin/anticheat/action', requireAuth, requireUnbanned, requireStaffManager, (req: AuthenticatedRequest, res) => {
@@ -997,6 +1035,7 @@ async function startServer() {
     };
     delete store.grants[targetKey];
     livePlayers.delete(targetKey);
+    disconnectBannedUser(targetKey);
     schedulePersist();
     res.json({ ok: true });
   });
@@ -1378,18 +1417,110 @@ async function startServer() {
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+  const trackWss = new WebSocketServer({ noServer: true });
+
+  // Live Player Tracking & Vision WS state
+  const trackSockets = new Map<string, Set<WebSocket>>();
+  const trackerWatchers = new Map<WebSocket, { uid: string; targetKey: string | null }>();
+  const playerWatchActive = new Map<string, boolean>();
+  const lastTrackFrameAt = new Map<string, number>();
+
+  function sendWsJson(ws: WebSocket, type: string, payload: unknown): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type, payload }));
+    } catch {
+      // Ignore send errors on closing sockets
+    }
+  }
+
+  function disconnectBannedUser(usernameKey: string): void {
+    const sockets = trackSockets.get(usernameKey);
+    if (sockets) {
+      for (const s of sockets) {
+        sendWsJson(s, 'track:banned', { banned: true });
+        try {
+          s.close(1008, 'Account banned');
+        } catch {
+          // Ignore close errors
+        }
+      }
+      trackSockets.delete(usernameKey);
+    }
+    for (const [watcherWs, state] of trackerWatchers.entries()) {
+      if (state.uid === usernameKey) {
+        trackerWatchers.delete(watcherWs);
+      }
+    }
+    syncWatchStates();
+  }
+
+  function syncWatchStates(): void {
+    const watchedKeys = new Set<string>();
+    for (const [watcherWs, state] of trackerWatchers.entries()) {
+      if (watcherWs.readyState !== WebSocket.OPEN) {
+        trackerWatchers.delete(watcherWs);
+        continue;
+      }
+      const access = computeAccess(state.uid);
+      if (!access.isSuperAdmin && !access.isCoOwner) {
+        trackerWatchers.delete(watcherWs);
+        continue;
+      }
+      if (state.targetKey) watchedKeys.add(state.targetKey);
+    }
+
+    for (const [uid, sockets] of trackSockets.entries()) {
+      const shouldStream = watchedKeys.has(uid);
+      const prev = playerWatchActive.get(uid) ?? false;
+      if (prev !== shouldStream) {
+        playerWatchActive.set(uid, shouldStream);
+        for (const s of sockets) {
+          sendWsJson(s, 'track:watch_state', { active: shouldStream });
+        }
+      }
+    }
+  }
+
+  function broadcastTrackRosterToWatchers(): void {
+    if (trackerWatchers.size === 0) return;
+    const snapshot = serializeTrackedPlayers();
+    const encoded = JSON.stringify({ type: 'track:players', payload: snapshot });
+    for (const [watcherWs, state] of trackerWatchers.entries()) {
+      if (watcherWs.readyState !== WebSocket.OPEN) {
+        trackerWatchers.delete(watcherWs);
+        continue;
+      }
+      const access = computeAccess(state.uid);
+      if (!access.isSuperAdmin && !access.isCoOwner) {
+        trackerWatchers.delete(watcherWs);
+        continue;
+      }
+      try {
+        watcherWs.send(encoded);
+      } catch {
+        // Ignore send errors
+      }
+    }
+  }
 
   server.on('upgrade', (req, socket, head) => {
     try {
       const host = req.headers.host || 'localhost';
       const pathname = new URL(req.url || '/', `http://${host}`).pathname;
-      if (pathname !== '/ws/pvp') {
-        // Leave non-PvP WebSocket upgrades (e.g. Vite HMR on "/") untouched
+      if (pathname === '/ws/pvp') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        wss.emit('connection', ws, req);
-      });
+      if (pathname === '/ws/track') {
+        trackWss.handleUpgrade(req, socket, head, (ws) => {
+          trackWss.emit('connection', ws, req);
+        });
+        return;
+      }
+      // Leave non-app WebSocket upgrades (e.g. Vite HMR on "/") untouched
     } catch {
       socket.destroy();
     }
@@ -1762,13 +1893,135 @@ async function startServer() {
     ws.on('error', removeFromActiveRoom);
   });
 
+  // Real-time player presence & first-person vision WebSocket
+  trackWss.on('connection', (ws, req) => {
+    const token = extractWsToken(req);
+    const decoded = token ? verifySessionToken(token) : null;
+    const account = decoded ? store.accounts[decoded.sub] : undefined;
+    if (!account || store.bans[account.usernameKey]) {
+      ws.close(1008, 'Authentication required');
+      return;
+    }
+
+    const uid = account.usernameKey;
+    let sockets = trackSockets.get(uid);
+    if (!sockets) {
+      sockets = new Set();
+      trackSockets.set(uid, sockets);
+    }
+    sockets.add(ws);
+
+    // Inform newly connected tab if an Owner/Co-Owner is already watching this player
+    const isAlreadyWatched = playerWatchActive.get(uid) ?? false;
+    sendWsJson(ws, 'track:watch_state', { active: isAlreadyWatched });
+
+    const cleanup = () => {
+      const set = trackSockets.get(uid);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) {
+          trackSockets.delete(uid);
+          playerWatchActive.delete(uid);
+          lastTrackFrameAt.delete(uid);
+        }
+      }
+      if (trackerWatchers.has(ws)) {
+        trackerWatchers.delete(ws);
+        syncWatchStates();
+      }
+    };
+
+    ws.on('message', (raw) => {
+      let msg: { type?: string; payload?: Record<string, unknown> };
+      try {
+        msg = JSON.parse(String(raw || '{}'));
+      } catch {
+        return;
+      }
+      if (store.bans[uid]) {
+        disconnectBannedUser(uid);
+        return;
+      }
+      const p = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+
+      if (msg.type === 'track:heartbeat') {
+        const now = Date.now();
+        const prevFrameAt = lastTrackFrameAt.get(uid) ?? 0;
+        const allowFrame = now - prevFrameAt >= 150;
+        if (!allowFrame) {
+          return;
+        }
+        lastTrackFrameAt.set(uid, now);
+        const access = computeAccess(uid);
+        const streaming = Boolean(playerWatchActive.get(uid));
+        const result = ingestPlayerTelemetry(account, access, p, streaming);
+        if (result.banned) {
+          disconnectBannedUser(uid);
+          return;
+        }
+        sendWsJson(ws, 'track:ack', { strikes: result.strikes, banned: false });
+
+        // Push live frame immediately to any Owner/Co-Owner watching this player
+        if (trackerWatchers.size > 0) {
+          const encoded = JSON.stringify({ type: 'track:player_update', payload: result.entry });
+          for (const [watcherWs, wState] of trackerWatchers.entries()) {
+            if (watcherWs.readyState !== WebSocket.OPEN) continue;
+            const wAccess = computeAccess(wState.uid);
+            if (!wAccess.isSuperAdmin && !wAccess.isCoOwner) continue;
+            if (wState.targetKey === uid) {
+              try {
+                watcherWs.send(encoded);
+              } catch {
+                // Ignore send errors
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'track:subscribe' || msg.type === 'track:watch') {
+        const access = computeAccess(uid);
+        if (!access.isSuperAdmin && !access.isCoOwner) {
+          sendWsJson(ws, 'track:error', { error: 'Owner or Co-Owner access required.' });
+          return;
+        }
+        const rawTarget = typeof p.targetKey === 'string' ? normalizeKey(p.targetKey) : '';
+        const prev = trackerWatchers.get(ws);
+        trackerWatchers.set(ws, {
+          uid,
+          targetKey: msg.type === 'track:watch' ? (rawTarget || null) : (prev?.targetKey ?? null),
+        });
+        syncWatchStates();
+        sendWsJson(ws, 'track:players', serializeTrackedPlayers());
+        return;
+      }
+
+      if (msg.type === 'track:unsubscribe') {
+        if (trackerWatchers.has(ws)) {
+          trackerWatchers.delete(ws);
+          syncWatchStates();
+        }
+      }
+    });
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  });
+
+  const trackTicker = setInterval(() => {
+    broadcastTrackRosterToWatchers();
+  }, 1000);
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Blade Arena 3D server listening on http://0.0.0.0:${PORT}`);
   });
 
   const handleShutdown = () => {
     clearInterval(pvpTicker);
+    clearInterval(trackTicker);
     wss.close();
+    trackWss.close();
     flushStoreSync();
     server.close(() => process.exit(0));
   };

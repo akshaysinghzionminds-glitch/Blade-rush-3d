@@ -514,6 +514,7 @@ export class KnifeArenaEngine {
   private visionCtx: CanvasRenderingContext2D | null = null;
   private lastVisionCaptureAt = 0;
   private lastVisionFrame = '';
+  private visionHighRate = false;
   private integrityHash = '';
   private tamperFlags: string[] = [];
 
@@ -4167,20 +4168,35 @@ export class KnifeArenaEngine {
     }
   }
 
+  public setVisionHighRate(enabled: boolean): void {
+    this.visionHighRate = enabled;
+    if (enabled) {
+      this.lastVisionCaptureAt = 0;
+    }
+  }
+
   private captureVisionFrame(now: number): void {
     if (!this.accountKey || this.authBlocked) return;
-    if (now - this.lastVisionCaptureAt < 750) return;
+    const minInterval = this.visionHighRate ? 200 : 750;
+    if (now - this.lastVisionCaptureAt < minInterval) return;
     this.lastVisionCaptureAt = now;
+    const w = this.visionHighRate ? 320 : 192;
+    const h = this.visionHighRate ? 180 : 108;
+    const quality = this.visionHighRate ? 0.56 : 0.45;
     try {
       if (!this.visionCanvas && typeof document !== 'undefined') {
         this.visionCanvas = document.createElement('canvas');
-        this.visionCanvas.width = 192;
-        this.visionCanvas.height = 108;
+        this.visionCanvas.width = w;
+        this.visionCanvas.height = h;
         this.visionCtx = this.visionCanvas.getContext('2d');
       }
       if (this.visionCanvas && this.visionCtx) {
-        this.visionCtx.drawImage(this.renderer.domElement, 0, 0, 192, 108);
-        this.lastVisionFrame = this.visionCanvas.toDataURL('image/jpeg', 0.42);
+        if (this.visionCanvas.width !== w || this.visionCanvas.height !== h) {
+          this.visionCanvas.width = w;
+          this.visionCanvas.height = h;
+        }
+        this.visionCtx.drawImage(this.renderer.domElement, 0, 0, w, h);
+        this.lastVisionFrame = this.visionCanvas.toDataURL('image/jpeg', quality);
       }
     } catch {
       // Ignore WebGL readback restrictions if canvas context is lost
@@ -4189,6 +4205,8 @@ export class KnifeArenaEngine {
 
   public getTelemetrySnapshot(): {
     mode: string;
+    status: 'playing' | 'lobby' | 'paused';
+    roomCode: string;
     wave: number;
     health: number;
     armorHp: number;
@@ -4202,6 +4220,7 @@ export class KnifeArenaEngine {
     y: number;
     z: number;
     yaw: number;
+    pitch: number;
     kills: number;
     platinumEmperor: boolean;
     frameDataUrl: string;
@@ -4210,8 +4229,16 @@ export class KnifeArenaEngine {
     const ab = this.save.equippedAbility;
     const evoName = ab ? getSkillEvolutionInfo(ab, this.save.skillLevel).evolvedName : 'None';
     const flags = this.tamperFlags.splice(0, this.tamperFlags.length);
+    const activeMode = this.inWave ? (this.gameMode ?? 'wave') : 'lobby';
+    const anyPauseModal =
+      this.menuOpen || this.lockerOpen || this.shopOpen || this.adminOpen || this.guideOpen || this.externalModalOpen;
+    const status: 'playing' | 'lobby' | 'paused' =
+      anyPauseModal ? 'paused' : activeMode === 'lobby' ? 'lobby' : 'playing';
+    const roomCode = this.gameMode === 'pvp' ? this.pvpRoomCode : '';
     return {
-      mode: this.inWave ? (this.gameMode ?? 'wave') : 'lobby',
+      mode: activeMode,
+      status,
+      roomCode,
       wave: this.waveNumber,
       health: Math.round(this.playerHealth),
       armorHp: Math.round(this.save.armorHp),
@@ -4225,6 +4252,7 @@ export class KnifeArenaEngine {
       y: Math.round(this.playerPos.y * 100) / 100,
       z: Math.round(this.playerPos.z * 100) / 100,
       yaw: Math.round(this.playerYaw * 100) / 100,
+      pitch: Math.round(this.playerPitch * 100) / 100,
       kills: this.enemiesKilled,
       platinumEmperor: this.save.platinumEmperor,
       frameDataUrl: this.lastVisionFrame,

@@ -38,6 +38,7 @@ import { SkillRollCutsceneOverlay } from './components/SkillRollCutsceneOverlay'
 import { ChestCutsceneOverlay } from './components/ChestCutsceneOverlay';
 import { MobileControls } from './components/MobileControls';
 import { GuideBenModal } from './components/GuideBenModal';
+import { LiveTrackerModal } from './components/LiveTrackerModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { detectMobileDevice } from './game/mobileInput';
 import {
@@ -72,6 +73,7 @@ import {
   LivePlayerTelemetry,
   MemberStatus,
   performAntiCheatAction,
+  PlayerTrackingRealtimeClient,
   pushMyPresence,
   PvpRealtimeClient,
   revokeAdminByKey,
@@ -170,9 +172,14 @@ export default function App() {
   const [livePlayersList, setLivePlayersList] = useState<LivePlayerTelemetry[]>([]);
   const [antiCheatRecords, setAntiCheatRecords] = useState<AntiCheatRecord[]>([]);
   const [spectatedPlayerKey, setSpectatedPlayerKey] = useState<string | null>(null);
+  const [trackerOpen, setTrackerOpen] = useState(false);
+  const [trackWsConnected, setTrackWsConnected] = useState(false);
+  const [beingWatched, setBeingWatched] = useState(false);
+  const [localPreviewPlayer, setLocalPreviewPlayer] = useState<LivePlayerTelemetry | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const dirtySaveRef = useRef(false);
   const pvpClientRef = useRef<PvpRealtimeClient | null>(null);
+  const trackClientRef = useRef<PlayerTrackingRealtimeClient | null>(null);
 
   useEffect(() => {
     const el = mountRef.current;
@@ -440,21 +447,140 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [inPvpActive]);
 
-  // Inform game engine when Guest Gate, Rooms modal, Vision Spectate, or ban overlay is open
+  // Inform game engine when Guest Gate, Rooms modal, Live Tracker, or ban overlay is open
   useEffect(() => {
     engineRef.current?.setExternalModalOpen(
-      !guestAccount || roomsOpen || isBanned || Boolean(spectatedPlayerKey)
+      !guestAccount || roomsOpen || isBanned || trackerOpen || Boolean(spectatedPlayerKey)
     );
-  }, [guestAccount, roomsOpen, isBanned, spectatedPlayerKey]);
+  }, [guestAccount, roomsOpen, isBanned, trackerOpen, spectatedPlayerKey]);
+
+  // Global [V] shortcut for Owner / Co-Owner to open Live Player Tracker & Vision
+  useEffect(() => {
+    const canTrack = Boolean(guestAccount && !isBanned && (hud?.isSuperAdmin || hud?.isCoOwner));
+    if (!canTrack) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyV' || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      e.preventDefault();
+      setTrackerOpen((prev) => {
+        const next = !prev;
+        if (!next) setSpectatedPlayerKey(null);
+        return next;
+      });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [guestAccount, isBanned, hud?.isSuperAdmin, hud?.isCoOwner]);
+
+  // Connect real-time /ws/track WebSocket for presence, anti-cheat & live POV streaming
+  useEffect(() => {
+    if (!guestAccount || isBanned || isBackendUnavailableMode()) {
+      trackClientRef.current?.disconnect();
+      trackClientRef.current = null;
+      setTrackWsConnected(false);
+      setBeingWatched(false);
+      engineRef.current?.setVisionHighRate(false);
+      return;
+    }
+
+    const client = new PlayerTrackingRealtimeClient({
+      onConnectionChange: (connected) => {
+        setTrackWsConnected(connected);
+      },
+      onWatchState: (active) => {
+        setBeingWatched(active);
+        engineRef.current?.setVisionHighRate(active);
+      },
+      onPlayersSnapshot: (data) => {
+        setLivePlayersList(data.players);
+        setAntiCheatRecords(data.antiCheatRecords);
+      },
+      onPlayerUpdate: (updated) => {
+        setLivePlayersList((prev) => {
+          const idx = prev.findIndex((p) => p.usernameKey === updated.usernameKey);
+          if (idx === -1) return [updated, ...prev];
+          const copy = prev.slice();
+          copy[idx] = updated;
+          return copy;
+        });
+      },
+      onBanned: () => {
+        setIsBanned(true);
+      },
+    });
+    trackClientRef.current = client;
+    client.connect();
+
+    return () => {
+      client.disconnect();
+      if (trackClientRef.current === client) {
+        trackClientRef.current = null;
+      }
+      setTrackWsConnected(false);
+      setBeingWatched(false);
+      engineRef.current?.setVisionHighRate(false);
+    };
+  }, [guestAccount, isBanned]);
 
   // Send periodic telemetry + live first-person vision frame & anti-cheat heartbeat
+  // Streams at ~4.5 FPS via WebSocket when an Owner/Co-Owner is watching this player
   useEffect(() => {
     if (!guestAccount || isBanned) return;
     let cancelled = false;
+    const isLocalMode = isBackendUnavailableMode();
     const pushTelemetry = async () => {
       const eng = engineRef.current;
       if (!eng || cancelled) return;
       const snap = eng.getTelemetrySnapshot();
+      if (isLocalMode) {
+        const localRole: LivePlayerTelemetry['role'] = hud?.isSuperAdmin
+          ? 'owner'
+          : hud?.isCoOwner
+            ? 'co_owner'
+            : hud?.adminRole === 'admin'
+              ? 'admin'
+              : hud?.adminRole === 'helper'
+                ? 'helper'
+                : snap.platinumEmperor
+                  ? 'emperor'
+                  : 'player';
+        setLocalPreviewPlayer({
+          usernameKey: guestAccount.usernameKey,
+          username: guestAccount.username,
+          role: localRole,
+          mode: snap.mode,
+          status: snap.status,
+          roomCode: snap.roomCode,
+          wave: snap.wave,
+          health: snap.health,
+          armorHp: snap.armorHp,
+          armorMax: snap.armorMax,
+          coins: snap.coins,
+          skillLevel: snap.skillLevel,
+          equippedKnife: snap.equippedKnife,
+          equippedAbility: snap.equippedAbility,
+          abilityEvoName: snap.abilityEvoName,
+          x: snap.x,
+          y: snap.y,
+          z: snap.z,
+          yaw: snap.yaw,
+          pitch: snap.pitch,
+          kills: snap.kills,
+          platinumEmperor: snap.platinumEmperor,
+          frameDataUrl: snap.frameDataUrl,
+          streamingVision: trackerOpen,
+          strikes: 0,
+          lastFlag: '',
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+      const wsSent = trackClientRef.current?.sendHeartbeat(snap) ?? false;
+      if (wsSent) return;
       try {
         const res = await sendPlayerHeartbeat(snap);
         if (!cancelled && res?.banned) {
@@ -464,27 +590,40 @@ export default function App() {
         // Transient network error — retry on next interval
       }
     };
+    if (isLocalMode && trackerOpen) {
+      engSetHighRate(true);
+    } else if (isLocalMode) {
+      engSetHighRate(false);
+    }
+    function engSetHighRate(on: boolean) {
+      engineRef.current?.setVisionHighRate(on);
+    }
     void pushTelemetry();
+    const intervalMs = beingWatched || (isLocalMode && trackerOpen) ? 220 : 850;
     const timer = window.setInterval(() => {
       void pushTelemetry();
-    }, 850);
+    }, intervalMs);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [guestAccount, isBanned]);
+  }, [guestAccount, isBanned, beingWatched, trackerOpen, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminRole]);
 
-  // Poll live playing accounts, POV vision frames & anti-cheat logs for Owner / Co-Owner
+  // Subscribe to real-time player roster & active target POV stream for Owner / Co-Owner
+  const defaultWatchKey = livePlayersList[0]?.usernameKey ?? null;
+  const effectiveWatchTarget = spectatedPlayerKey ?? (trackerOpen ? defaultWatchKey : null);
   useEffect(() => {
     const canViewVision = Boolean(hud?.isSuperAdmin || hud?.isCoOwner);
-    const shouldPoll = Boolean(
+    const activeWatch = Boolean(
       guestAccount &&
         !isBanned &&
         canViewVision &&
         !isBackendUnavailableMode() &&
-        (hud?.adminOpen || spectatedPlayerKey)
+        (hud?.adminOpen || trackerOpen || spectatedPlayerKey)
     );
-    if (!shouldPoll) return;
+    trackClientRef.current?.setSubscription(activeWatch, activeWatch ? effectiveWatchTarget : null);
+    if (!activeWatch) return;
+
     let cancelled = false;
     const refreshLivePlayers = async () => {
       try {
@@ -497,14 +636,27 @@ export default function App() {
       }
     };
     void refreshLivePlayers();
-    const timer = window.setInterval(() => {
-      void refreshLivePlayers();
-    }, 900);
+    // Poll HTTP only as fallback when WebSocket stream is disconnected
+    const timer = !trackWsConnected
+      ? window.setInterval(() => {
+          void refreshLivePlayers();
+        }, 1200)
+      : null;
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearInterval(timer);
     };
-  }, [guestAccount, isBanned, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminOpen, spectatedPlayerKey]);
+  }, [
+    guestAccount,
+    isBanned,
+    hud?.isSuperAdmin,
+    hud?.isCoOwner,
+    hud?.adminOpen,
+    trackerOpen,
+    spectatedPlayerKey,
+    effectiveWatchTarget,
+    trackWsConnected,
+  ]);
 
   // Live subscribe to active multiplayer room metadata and members
   const activeRoomCode = activeRoom?.roomCode ?? null;
@@ -576,6 +728,12 @@ export default function App() {
     setLivePlayersList([]);
     setAntiCheatRecords([]);
     setSpectatedPlayerKey(null);
+    setTrackerOpen(false);
+    setLocalPreviewPlayer(null);
+    setBeingWatched(false);
+    trackClientRef.current?.disconnect();
+    trackClientRef.current = null;
+    engineRef.current?.setVisionHighRate(false);
     engineRef.current?.setAccountScope(null);
     engineRef.current?.setAdminAccess(false, false, [], 'none', false);
   };
@@ -872,11 +1030,15 @@ export default function App() {
     !hud.guideOpen &&
     !hud.adminOpen &&
     !roomsOpen &&
+    !trackerOpen &&
     !spectatedPlayerKey;
 
-  const spectatedPlayer = spectatedPlayerKey
-    ? livePlayersList.find((p) => p.usernameKey === spectatedPlayerKey) ?? null
-    : null;
+  const isLocalTrackerPreview = isBackendUnavailableMode();
+  const trackerPlayers = isLocalTrackerPreview
+    ? localPreviewPlayer
+      ? [localPreviewPlayer]
+      : []
+    : livePlayersList;
 
   const equippedKnifeDef = hud ? KNIFE_TYPES[hud.save.equippedKnife.type] ?? KNIFE_TYPES[0] : KNIFE_TYPES[0];
   const currentKnifeDmg = hud ? applyPlayerDamageUpgrade(equippedKnifeDef.damage, hud.damageLevel) : equippedKnifeDef.damage;
@@ -1205,6 +1367,22 @@ export default function App() {
           >
             {hud.muted ? <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
           </button>
+          {hud.adminAuthorized && (hud.isSuperAdmin || hud.isCoOwner) && (
+            <button
+              type="button"
+              data-testid="open-live-tracker-btn"
+              onClick={() => {
+                setTrackerOpen(true);
+              }}
+              className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-emerald-600/90 hover:bg-emerald-500 border border-emerald-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Track Playing Players & Live First-Person Vision [V]"
+            >
+              <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              <span className="hidden lg:inline">
+                Track [V]{trackerPlayers.length > 0 ? ` (${trackerPlayers.length})` : ''}
+              </span>
+            </button>
+          )}
           {hud.adminAuthorized && (
             <button
               type="button"
@@ -2569,20 +2747,33 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <Eye className="w-5 h-5 text-emerald-300" />
                       <h3 className="font-display text-lg font-bold text-emerald-200">
-                        Live Playing Players · First-Person Vision &amp; Anti-Cheat ({livePlayersList.length} Online)
+                        Live Playing Players · First-Person Vision &amp; Anti-Cheat ({trackerPlayers.length} Online)
                       </h3>
                     </div>
-                    <span className="text-[11px] font-mono-num text-emerald-200/80">
-                      Real-time POV feed · Server auto-bans at 4 anti-cheat strikes
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-mono-num text-emerald-200/80 hidden sm:inline">
+                        Real-time POV feed · Auto-ban at 4 strikes
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          engineRef.current?.closeAdmin();
+                          setTrackerOpen(true);
+                        }}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Open Radar &amp; Tracker [V]</span>
+                      </button>
+                    </div>
                   </div>
-                  {livePlayersList.length === 0 ? (
+                  {trackerPlayers.length === 0 ? (
                     <div className="text-xs text-slate-400">
                       Waiting for active player heartbeats...
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-96 overflow-y-auto locker-scroll pr-1">
-                      {livePlayersList.map((p) => {
+                      {trackerPlayers.map((p) => {
                         const isPlayerOwner = p.role === 'owner';
                         return (
                           <div
@@ -2642,7 +2833,10 @@ export default function App() {
                             <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/10">
                               <button
                                 type="button"
-                                onClick={() => setSpectatedPlayerKey(p.usernameKey)}
+                                onClick={() => {
+                                  setSpectatedPlayerKey(p.usernameKey);
+                                  setTrackerOpen(true);
+                                }}
                                 className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold cursor-pointer"
                               >
                                 <Eye className="w-3.5 h-3.5" />
@@ -3003,117 +3197,60 @@ export default function App() {
         </div>
       )}
 
-      {/* Live First-Person Player Vision Spectate Modal */}
-      {spectatedPlayer && guestAccount && !isBanned && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/92 p-3 sm:p-6">
-          <div className="w-full max-w-4xl rounded-2xl bg-slate-950 border border-emerald-400/50 p-4 sm:p-5 text-white shadow-2xl flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
-              <div className="flex items-center gap-2 min-w-0">
-                <Eye className="w-5 h-5 text-emerald-300 shrink-0" />
-                <div className="min-w-0">
-                  <h2 className="font-display text-lg sm:text-xl font-bold text-emerald-200 truncate">
-                    Live First-Person Vision: {spectatedPlayer.username}
-                  </h2>
-                  <p className="text-xs font-mono-num text-slate-300 truncate">
-                    {spectatedPlayer.mode.toUpperCase()} {spectatedPlayer.wave > 0 ? `· Wave ${spectatedPlayer.wave}` : '· Lobby'} ·{' '}
-                    {spectatedPlayer.equippedKnife} · {spectatedPlayer.abilityEvoName || spectatedPlayer.equippedAbility || 'No Skill'} (Lv.{spectatedPlayer.skillLevel})
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSpectatedPlayerKey(null)}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white cursor-pointer"
-              >
-                Close Vision
-              </button>
-            </div>
-
-            <div className="relative aspect-video w-full rounded-xl overflow-hidden border border-emerald-400/35 bg-slate-900 flex items-center justify-center">
-              {spectatedPlayer.frameDataUrl ? (
-                <img
-                  src={spectatedPlayer.frameDataUrl}
-                  alt={`${spectatedPlayer.username} live POV`}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="text-sm text-slate-400 font-mono-num">
-                  Waiting for player POV camera stream...
-                </div>
-              )}
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="w-3 h-3 rounded-full border-2 border-emerald-300/80 shadow" />
-              </div>
-              <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-slate-950/80 border border-white/15 text-[11px] font-mono-num text-emerald-200">
-                ● LIVE POV · XYZ ({spectatedPlayer.x}, {spectatedPlayer.y}, {spectatedPlayer.z}) · Kills: {spectatedPlayer.kills}
-              </div>
-              <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded bg-slate-950/80 border border-white/15 text-xs font-mono-num">
-                <span className="text-emerald-300">
-                  HP {spectatedPlayer.health}/100 · Armor {spectatedPlayer.armorHp}/{spectatedPlayer.armorMax}
-                </span>
-                <span className="text-amber-300">
-                  {spectatedPlayer.coins.toLocaleString()} coins
-                </span>
-                <span className={spectatedPlayer.strikes > 0 ? 'text-rose-300 font-bold' : 'text-slate-300'}>
-                  Anti-Cheat Strikes: {spectatedPlayer.strikes}
-                </span>
-              </div>
-            </div>
-
-            {spectatedPlayer.role !== 'owner' && (
-              <div className="flex flex-wrap justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await performAntiCheatAction(spectatedPlayer.usernameKey, 'reset_save');
-                      setAdminManageMsg(`Reset save for ${spectatedPlayer.username} to safe starter defaults.`);
-                    } catch (err) {
-                      setAdminManageMsg(err instanceof Error ? err.message : 'Action failed.');
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-bold text-white cursor-pointer"
-                >
-                  Reset Save
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await performAntiCheatAction(spectatedPlayer.usernameKey, 'clear_strikes');
-                      setAdminManageMsg(`Cleared anti-cheat strikes for ${spectatedPlayer.username}.`);
-                    } catch (err) {
-                      setAdminManageMsg(err instanceof Error ? err.message : 'Action failed.');
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
-                >
-                  Clear Strikes
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await performAntiCheatAction(
-                        spectatedPlayer.usernameKey,
-                        'ban',
-                        spectatedPlayer.lastFlag || 'Cheating observed in Live Vision'
-                      );
-                      setAdminManageMsg(`Banned ${spectatedPlayer.username} from Live Vision.`);
-                      setSpectatedPlayerKey(null);
-                    } catch (err) {
-                      setAdminManageMsg(err instanceof Error ? err.message : 'Action failed.');
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white cursor-pointer"
-                >
-                  Ban Cheater
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* Live Player Tracker & First-Person Vision Modal */}
+      {(trackerOpen || Boolean(spectatedPlayerKey)) &&
+        guestAccount &&
+        !isBanned &&
+        hud &&
+        (hud.isSuperAdmin || hud.isCoOwner) && (
+          <LiveTrackerModal
+            players={trackerPlayers}
+            selectedKey={spectatedPlayerKey}
+            onSelectPlayer={(key) => setSpectatedPlayerKey(key)}
+            onClose={() => {
+              setTrackerOpen(false);
+              setSpectatedPlayerKey(null);
+            }}
+            onRefresh={async () => {
+              try {
+                const res = await fetchAdminLivePlayers();
+                setLivePlayersList(res.players);
+                setAntiCheatRecords(res.antiCheatRecords);
+              } catch (err) {
+                setAdminManageMsg(err instanceof Error ? err.message : 'Could not refresh players.');
+              }
+            }}
+            onAction={async (player, action) => {
+              try {
+                await performAntiCheatAction(
+                  player.usernameKey,
+                  action,
+                  action === 'ban'
+                    ? player.lastFlag || 'Cheating observed in Live Vision'
+                    : undefined
+                );
+                if (action === 'reset_save') {
+                  setAdminManageMsg(`Reset save for ${player.username} to safe starter defaults.`);
+                } else if (action === 'clear_strikes') {
+                  setAdminManageMsg(`Cleared anti-cheat strikes for ${player.username}.`);
+                } else {
+                  setAdminManageMsg(`Banned ${player.username} from Live Vision.`);
+                  if (spectatedPlayerKey === player.usernameKey) {
+                    setSpectatedPlayerKey(null);
+                  }
+                }
+                const res = await fetchAdminLivePlayers();
+                setLivePlayersList(res.players);
+                setAntiCheatRecords(res.antiCheatRecords);
+              } catch (err) {
+                setAdminManageMsg(err instanceof Error ? err.message : 'Action failed.');
+              }
+            }}
+            wsConnected={trackWsConnected}
+            isLocalPreview={isLocalTrackerPreview}
+            statusMessage={adminManageMsg}
+          />
+        )}
 
       {/* Banned User Lockout Screen */}
       {isBanned && guestAccount && (
