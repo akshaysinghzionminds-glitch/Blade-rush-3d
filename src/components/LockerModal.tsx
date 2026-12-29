@@ -691,7 +691,7 @@ export function LockerModal({ hud, engine, initialTab }: LockerModalProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-semibold text-slate-200">
-                    Skills [Q] · Lv.{hud.save.skillLevel}
+                    Skills [F] · Lv.{hud.save.skillLevel}
                   </h3>
                   <span className="px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/50 text-[10px] font-bold text-violet-200 font-mono-num">
                     {getSkillEvolutionTierLabel(getSkillEvolutionTier(hud.save.skillLevel))}

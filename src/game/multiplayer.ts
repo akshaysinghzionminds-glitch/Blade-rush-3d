@@ -6,8 +6,10 @@ import {
   isBackendUnavailableError,
   isBackendUnavailableMode,
   markBackendUnavailable,
+  probeBackendHealth,
   readOfflineBans,
   readOfflineGrants,
+  resetBackendUnavailable,
   resolveOfflineDisplayName,
   writeOfflineBans,
   writeOfflineGrants,
@@ -175,23 +177,23 @@ export function subscribeMyAccess(
   if (initialAccess) {
     onChange(initialAccess);
   }
-  if (isBackendUnavailableMode()) {
-    return () => {};
-  }
   let stopped = false;
   const poll = async () => {
-    if (stopped || isBackendUnavailableMode()) return;
+    if (stopped) return;
+    if (isBackendUnavailableMode()) {
+      const recovered = await probeBackendHealth();
+      if (!recovered || stopped) return;
+      resetBackendUnavailable();
+    }
     try {
       const next = await apiFetch<AccessState>('/api/admin/access');
       if (!stopped) onChange(next);
     } catch {
-      // Keep current state on transient network hiccup or static fallback
+      // Keep current state on transient network hiccup; next tick retries
     }
   };
-  if (!initialAccess) {
-    poll();
-  }
-  const timer = window.setInterval(poll, account.isOwner ? 15000 : 3000);
+  void poll();
+  const timer = window.setInterval(poll, account.isOwner ? 10000 : 2500);
   return () => {
     stopped = true;
     window.clearInterval(timer);
@@ -345,12 +347,52 @@ function removeOfflineBan(banKey: string): void {
   writeOfflineBans(bans);
 }
 
-export async function listAdminGrants(): Promise<AdminGrantDoc[]> {
+async function withTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    await new Promise((r) => setTimeout(r, 350));
+    return await fn();
+  }
+}
+
+export interface RegisteredAccountDoc {
+  username: string;
+  usernameKey: string;
+  isOwner: boolean;
+  role: AdminRole | 'owner' | 'none';
+  isBanned: boolean;
+  banReason: string;
+  online: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export async function listRegisteredAccounts(): Promise<RegisteredAccountDoc[]> {
   if (isBackendUnavailableMode()) {
-    return listOfflineGrantsNormalized();
+    const ok = await probeBackendHealth();
+    if (!ok) return [];
   }
   try {
-    const res = await apiFetch<{ grants: AdminGrantDoc[] }>('/api/admin/grants');
+    const res = await withTransientRetry(() =>
+      apiFetch<{ accounts: RegisteredAccountDoc[] }>('/api/admin/accounts')
+    );
+    return Array.isArray(res.accounts) ? res.accounts : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function listAdminGrants(): Promise<AdminGrantDoc[]> {
+  if (isBackendUnavailableMode()) {
+    const ok = await probeBackendHealth();
+    if (!ok) return listOfflineGrantsNormalized();
+  }
+  try {
+    const res = await withTransientRetry(() =>
+      apiFetch<{ grants: AdminGrantDoc[] }>('/api/admin/grants')
+    );
     return (res.grants || []).map((g) => {
       const permissions = sanitizePermissions(g.permissions);
       return {
@@ -363,8 +405,12 @@ export async function listAdminGrants(): Promise<AdminGrantDoc[]> {
     });
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    return listOfflineGrantsNormalized();
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      return listOfflineGrantsNormalized();
+    }
+    throw err;
   }
 }
 
@@ -387,24 +433,33 @@ export async function grantAdminByUsername(
   const cleanPerms = sanitizePermissions(permissions);
   const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
   if (isBackendUnavailableMode()) {
-    const entry = saveOfflineGrant(clean, cleanPerms, resolvedRole);
-    return { ...entry, offlineOnly: true };
+    const ok = await probeBackendHealth();
+    if (!ok) {
+      const entry = saveOfflineGrant(clean, cleanPerms, resolvedRole);
+      return { ...entry, offlineOnly: true };
+    }
   }
   try {
-    const res = await apiFetch<{ grant: AdminGrantDoc; accountExists?: boolean }>('/api/admin/grants', {
-      method: 'POST',
-      body: JSON.stringify({
-        username: clean,
-        permissions: cleanPerms,
-        role: resolvedRole,
-      }),
-    });
+    const res = await withTransientRetry(() =>
+      apiFetch<{ grant: AdminGrantDoc; accountExists?: boolean }>('/api/admin/grants', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: clean,
+          permissions: cleanPerms,
+          role: resolvedRole,
+        }),
+      })
+    );
     return { ...res.grant, accountExists: res.accountExists, offlineOnly: false };
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    const entry = saveOfflineGrant(clean, cleanPerms, resolvedRole);
-    return { ...entry, offlineOnly: true };
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      const entry = saveOfflineGrant(clean, cleanPerms, resolvedRole);
+      return { ...entry, offlineOnly: true };
+    }
+    throw new Error('Could not reach live server to save power. Please try again in a moment.');
   }
 }
 
@@ -416,86 +471,129 @@ export async function updateAdminPermissions(
   const cleanPerms = sanitizePermissions(permissions);
   const resolvedRole = inferRoleFromPermissions(cleanPerms, role);
   if (isBackendUnavailableMode()) {
-    return updateOfflineGrant(usernameKey, cleanPerms, resolvedRole);
+    const ok = await probeBackendHealth();
+    if (!ok) return updateOfflineGrant(usernameKey, cleanPerms, resolvedRole);
   }
   try {
-    const res = await apiFetch<{ grant: AdminGrantDoc }>(
-      `/api/admin/grants/${encodeURIComponent(usernameKey)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ permissions: cleanPerms, role: resolvedRole }),
-      }
+    const res = await withTransientRetry(() =>
+      apiFetch<{ grant: AdminGrantDoc }>(
+        `/api/admin/grants/${encodeURIComponent(usernameKey)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ permissions: cleanPerms, role: resolvedRole }),
+        }
+      )
     );
     return sanitizePermissions(res.grant.permissions);
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    return updateOfflineGrant(usernameKey, cleanPerms, resolvedRole);
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      return updateOfflineGrant(usernameKey, cleanPerms, resolvedRole);
+    }
+    throw new Error('Could not reach live server to update role. Please try again.');
   }
 }
 
 export async function revokeAdminByKey(usernameKey: string): Promise<void> {
   if (isBackendUnavailableMode()) {
-    revokeOfflineGrant(usernameKey);
-    return;
+    const ok = await probeBackendHealth();
+    if (!ok) {
+      revokeOfflineGrant(usernameKey);
+      return;
+    }
   }
   try {
-    await apiFetch<{ ok: boolean }>(`/api/admin/grants/${encodeURIComponent(usernameKey)}`, {
-      method: 'DELETE',
-    });
+    await withTransientRetry(() =>
+      apiFetch<{ ok: boolean }>(`/api/admin/grants/${encodeURIComponent(usernameKey)}`, {
+        method: 'DELETE',
+      })
+    );
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    revokeOfflineGrant(usernameKey);
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      revokeOfflineGrant(usernameKey);
+      return;
+    }
+    throw new Error('Could not reach live server to remove access. Please try again.');
   }
 }
 
 export async function listBans(): Promise<BanEntryDoc[]> {
   if (isBackendUnavailableMode()) {
-    return Object.values(readOfflineBans());
+    const ok = await probeBackendHealth();
+    if (!ok) return Object.values(readOfflineBans());
   }
   try {
-    const res = await apiFetch<{ bans: BanEntryDoc[] }>('/api/admin/bans');
+    const res = await withTransientRetry(() =>
+      apiFetch<{ bans: BanEntryDoc[] }>('/api/admin/bans')
+    );
     return res.bans || [];
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    return Object.values(readOfflineBans());
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      return Object.values(readOfflineBans());
+    }
+    throw err;
   }
 }
 
 export async function banTargetId(rawTarget: string, rawReason = ''): Promise<BanActionResult> {
   if (isBackendUnavailableMode()) {
-    const entry = saveOfflineBan(rawTarget, rawReason);
-    return { ...entry, offlineOnly: true };
+    const ok = await probeBackendHealth();
+    if (!ok) {
+      const entry = saveOfflineBan(rawTarget, rawReason);
+      return { ...entry, offlineOnly: true };
+    }
   }
   try {
-    const res = await apiFetch<{ ban: BanEntryDoc; accountExists?: boolean }>('/api/admin/bans', {
-      method: 'POST',
-      body: JSON.stringify({ target: rawTarget.trim(), reason: rawReason.trim() }),
-    });
+    const res = await withTransientRetry(() =>
+      apiFetch<{ ban: BanEntryDoc; accountExists?: boolean }>('/api/admin/bans', {
+        method: 'POST',
+        body: JSON.stringify({ target: rawTarget.trim(), reason: rawReason.trim() }),
+      })
+    );
     return { ...res.ban, accountExists: res.accountExists, offlineOnly: false };
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    const entry = saveOfflineBan(rawTarget, rawReason);
-    return { ...entry, offlineOnly: true };
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      const entry = saveOfflineBan(rawTarget, rawReason);
+      return { ...entry, offlineOnly: true };
+    }
+    throw new Error('Could not reach live server to ban player. Please try again.');
   }
 }
 
 export async function unbanByKey(banKey: string): Promise<void> {
   if (isBackendUnavailableMode()) {
-    removeOfflineBan(banKey);
-    return;
+    const ok = await probeBackendHealth();
+    if (!ok) {
+      removeOfflineBan(banKey);
+      return;
+    }
   }
   try {
-    await apiFetch<{ ok: boolean }>(`/api/admin/bans/${encodeURIComponent(banKey)}`, {
-      method: 'DELETE',
-    });
+    await withTransientRetry(() =>
+      apiFetch<{ ok: boolean }>(`/api/admin/bans/${encodeURIComponent(banKey)}`, {
+        method: 'DELETE',
+      })
+    );
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    markBackendUnavailable();
-    removeOfflineBan(banKey);
+    const alive = await probeBackendHealth();
+    if (!alive) {
+      markBackendUnavailable();
+      removeOfflineBan(banKey);
+      return;
+    }
+    throw new Error('Could not reach live server to unban player. Please try again.');
   }
 }
 
@@ -1056,4 +1154,62 @@ export class PlayerTrackingRealtimeClient {
   }
 }
 
+export async function claimDailyLoginBonus(): Promise<{
+  ok: boolean;
+  save: import('./gameData').SaveData;
+  claim: import('./dailyLogin').DailyLoginClaimResult;
+  offlineOnly?: boolean;
+}> {
+  const { ApiRequestError, apiFetch, isBackendUnavailableMode, probeBackendHealth } = await import('./guestAuth');
+  const { applyDailyLoginClaim, loadSave, persistSave } = await import('./gameData');
 
+  const tryOffline = () => {
+    const res = applyDailyLoginClaim(loadSave(), new Date());
+    if (!res) {
+      throw new ApiRequestError("Already claimed today's daily login bonus!", 409, true);
+    }
+    persistSave(res.nextSave);
+    return { ok: true, save: res.nextSave, claim: res.claim, offlineOnly: true };
+  };
+
+  if (isBackendUnavailableMode()) {
+    const healthy = await probeBackendHealth();
+    if (!healthy) return tryOffline();
+  }
+
+  return apiFetch<{
+    ok: boolean;
+    save: import('./gameData').SaveData;
+    claim: import('./dailyLogin').DailyLoginClaimResult;
+  }>('/api/daily-login/claim', { method: 'POST' });
+}
+
+export async function buyNextDayLoginReward(): Promise<{
+  ok: boolean;
+  save: import('./gameData').SaveData;
+  claim: import('./dailyLogin').DailyLoginClaimResult;
+  offlineOnly?: boolean;
+}> {
+  const { ApiRequestError, apiFetch, isBackendUnavailableMode, probeBackendHealth } = await import('./guestAuth');
+  const { buyNextDayReward, loadSave, persistSave } = await import('./gameData');
+
+  const tryOffline = () => {
+    const res = buyNextDayReward(loadSave(), new Date());
+    if (!res) {
+      throw new ApiRequestError("Insufficient coins! Need 100M coins for normal days or 1B coins for Day 7 Mythic reward.", 400, true);
+    }
+    persistSave(res.nextSave);
+    return { ok: true, save: res.nextSave, claim: res.claim, offlineOnly: true };
+  };
+
+  if (isBackendUnavailableMode()) {
+    const healthy = await probeBackendHealth();
+    if (!healthy) return tryOffline();
+  }
+
+  return apiFetch<{
+    ok: boolean;
+    save: import('./gameData').SaveData;
+    claim: import('./dailyLogin').DailyLoginClaimResult;
+  }>('/api/daily-login/buy-next', { method: 'POST' });
+}

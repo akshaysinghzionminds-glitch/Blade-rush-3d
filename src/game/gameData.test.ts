@@ -73,8 +73,8 @@ test('hard and soft pity guarantee Epic+, Legendary+, and Mythic drops and reset
   // Epic+ hard pity at PITY_LIMITS.epic - 1 prior misses
   assert.equal(PITY_LIMITS.epic, 5);
   assert.equal(PITY_LIMITS.legendary, 15);
-  assert.equal(PITY_LIMITS.mythicSoftStart, 30);
-  assert.equal(PITY_LIMITS.mythic, 50);
+  assert.equal(PITY_LIMITS.mythicSoftStart, 450);
+  assert.equal(PITY_LIMITS.mythic, 750);
   const epicOdds = getEffectiveChestOdds(0, { epic: PITY_LIMITS.epic - 1, legendary: 4, mythic: 4, totalOpens: 4 });
   assert.equal(epicOdds[0], 0);
   assert.equal(epicOdds[1], 0);

@@ -27,6 +27,7 @@ interface LiveTrackerModalProps {
   isLocalPreview: boolean;
   canModerate: boolean;
   statusMessage?: string;
+  selfKey?: string;
 }
 
 function formatRoleBadge(role: LivePlayerTelemetry['role']): { label: string; cls: string } | null {
@@ -90,6 +91,7 @@ export function LiveTrackerModal({
   isLocalPreview,
   canModerate,
   statusMessage,
+  selfKey,
 }: LiveTrackerModalProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<TrackerFilter>('all');
@@ -104,24 +106,42 @@ export function LiveTrackerModal({
 
   const filteredPlayers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return players.filter((p) => {
-      if (q && !p.username.toLowerCase().includes(q) && !p.mode.toLowerCase().includes(q)) {
-        return false;
-      }
-      if (filter === 'playing') return p.status === 'playing' || p.mode !== 'lobby';
-      if (filter === 'wave') return p.mode !== 'lobby' && p.mode !== 'pvp';
-      if (filter === 'pvp') return p.mode === 'pvp';
-      if (filter === 'lobby') return p.mode === 'lobby';
-      return true;
-    });
-  }, [players, search, filter]);
+    return players
+      .filter((p) => {
+        if (q && !p.username.toLowerCase().includes(q) && !p.mode.toLowerCase().includes(q)) {
+          return false;
+        }
+        if (filter === 'playing') return p.status === 'playing' || p.mode !== 'lobby';
+        if (filter === 'wave') return p.mode !== 'lobby' && p.mode !== 'pvp';
+        if (filter === 'pvp') return p.mode === 'pvp';
+        if (filter === 'lobby') return p.mode === 'lobby';
+        return true;
+      })
+      .sort((a, b) => {
+        const aSelf = selfKey ? a.usernameKey === selfKey : false;
+        const bSelf = selfKey ? b.usernameKey === selfKey : false;
+        if (aSelf !== bSelf) return aSelf ? 1 : -1;
+        const aPlay = a.mode !== 'lobby' || a.status === 'playing';
+        const bPlay = b.mode !== 'lobby' || b.status === 'playing';
+        if (aPlay !== bPlay) return aPlay ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      });
+  }, [players, search, filter, selfKey]);
+
+  const otherPlayersCount = useMemo(
+    () => (selfKey ? players.filter((p) => p.usernameKey !== selfKey).length : players.length),
+    [players, selfKey]
+  );
 
   const activePlayer = useMemo(() => {
     if (selectedKey) {
       return players.find((p) => p.usernameKey === selectedKey) ?? null;
     }
-    return filteredPlayers[0] ?? players[0] ?? null;
-  }, [players, filteredPlayers, selectedKey]);
+    const other = selfKey
+      ? filteredPlayers.find((p) => p.usernameKey !== selfKey) ?? players.find((p) => p.usernameKey !== selfKey)
+      : null;
+    return other ?? filteredPlayers[0] ?? players[0] ?? null;
+  }, [players, filteredPlayers, selectedKey, selfKey]);
 
   const cyclePlayer = (delta: number) => {
     const pool = filteredPlayers.length > 0 ? filteredPlayers : players;
@@ -234,6 +254,12 @@ export function LiveTrackerModal({
         {isLocalPreview && (
           <div className="mx-4 mt-2.5 px-3 py-1.5 rounded-lg bg-amber-950/60 border border-amber-400/35 text-xs text-amber-100">
             Showing your live view on this device. Connect to the live game server to track and view other players across devices.
+          </div>
+        )}
+
+        {!isLocalPreview && otherPlayersCount === 0 && (
+          <div className="mx-4 mt-2.5 px-3 py-1.5 rounded-lg bg-sky-950/60 border border-sky-400/35 text-xs text-sky-100">
+            Only your account is connected right now. Open the same app URL in another tab or device and sign in with your test account to see it live here.
           </div>
         )}
 
@@ -410,6 +436,11 @@ export function LiveTrackerModal({
                           <span className="font-display text-sm font-bold text-white truncate">
                             {p.username}
                           </span>
+                          {selfKey && p.usernameKey === selfKey && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/45 text-[9px] font-bold text-emerald-200">
+                              YOU
+                            </span>
+                          )}
                           {roleBadge && (
                             <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${roleBadge.cls}`}>
                               {roleBadge.label}

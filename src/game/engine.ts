@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { sound } from './audio';
 import { BattleRoyaleArena, GunEmplacements } from './battleRoyale';
@@ -38,6 +39,7 @@ import {
   MEDKIT_HEAL_AMOUNT,
   PLATINUM_EMPEROR_COIN_MULT,
   PLATINUM_EMPEROR_COST,
+  PLAYER_DASH_COOLDOWN,
   PLAYER_DASH_SPEED,
   PLAYER_DASH_TIME,
   PLAYER_EYE_HEIGHT,
@@ -62,6 +64,7 @@ import {
   SaveData,
   TRAINER_LINES,
   abilityForRarity,
+  applyDailyLoginClaim,
   applyPlayerDamageUpgrade,
   computeChestPullOdds,
   defaultSave,
@@ -98,6 +101,7 @@ import { createProceduralTextures, createSignSprite, createStreakSprite, Texture
 import type { AdminCommand, AdminRole, PvpKillEvent, PvpMatchState, PvpThrowEvent } from './multiplayer';
 import {
   BADGE_DEFS,
+  TITLE_DEFS,
   type BadgeId,
   DIVINE_TITLE_IDS,
   QUEST_DEFS,
@@ -115,6 +119,16 @@ import {
   recordQuestProgress,
   syncQuestPeriods,
 } from './progression';
+import { type DailyLoginClaimResult, type DailyLoginState, evaluateDailyLogin } from './dailyLogin';
+import { SpawnPortalRooms } from './spawnRooms';
+import { AimGuideTrajectory } from './aimGuide';
+import { DamageTracker, type DamageStatsSnapshot } from './damageTracker';
+import {
+  TURRET_SKINS,
+  defaultTurretSkins,
+  defaultTurretBullets,
+  type TurretBulletType,
+} from './turretData';
 
 export interface PvpLeaderboardRow {
   uid: string;
@@ -169,6 +183,7 @@ export interface HudSnapshot {
   asuraTimeLeft: number;
   activeBuffText: string;
   slideCooldown: number;
+  dashCooldown: number;
   doubleJumpCooldown: number;
   controllerConnected: boolean;
   promptText: string;
@@ -196,6 +211,8 @@ export interface HudSnapshot {
   divineTitlesTotal: number;
   hasAllDivineTitles: boolean;
   testerUnlockedByDivine: boolean;
+  dailyLogin: DailyLoginState;
+  dailyLoginClaimable: boolean;
   ownedBadges: BadgeId[];
   badgeCoinMult: number;
   badgeDmgMult: number;
@@ -247,6 +264,10 @@ export interface HudSnapshot {
     timestamp: number;
   } | null;
   save: SaveData;
+  damageStats: DamageStatsSnapshot;
+  isAiming: boolean;
+  turretSkins: number[];
+  turretBulletTypes: TurretBulletType[];
 }
 
 interface AABB {
@@ -286,6 +307,8 @@ interface BotEntity {
   strafeTimer: number;
   vy: number;
   dodgeCd: number;
+  wanderHeading?: number;
+  wanderTimer?: number;
 }
 
 interface KnifeEntity {
@@ -355,12 +378,13 @@ interface SkillCutsceneState {
 
 interface NpcZone {
   pos: THREE.Vector3;
-  kind: 'crates' | 'talk' | 'guide' | 'gun';
+  kind: 'crates' | 'talk' | 'guide' | 'gun' | 'portal';
   prompt: string;
   gunIndex?: number;
   speaker?: string;
   lines?: string[];
   cityZone?: { hidden?: boolean };
+  portalMode?: GameModeId;
 }
 
 const ARENA_HALF = 62.0;
@@ -415,6 +439,7 @@ export class KnifeArenaEngine {
   private readonly textures: TexturePack;
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private cinemaPass: ShaderPass | null = null;
 
   // Scene groups
   private readonly wavesGroup = new THREE.Group();
@@ -426,6 +451,13 @@ export class KnifeArenaEngine {
   private brArena: BattleRoyaleArena | null = null;
   private duelArena: DuelArenaRoom | null = null;
   private guns: GunEmplacements | null = null;
+  private spawnRooms: SpawnPortalRooms | null = null;
+  private aimGuide: AimGuideTrajectory | null = null;
+  private readonly damageTracker = new DamageTracker();
+  private isAiming = false;
+  private isHoldingThrow = false;
+  private pointerDownTime = 0;
+  private hasFriendConnected = false;
   private dustPoints: THREE.Points | null = null;
   private readonly remotePlayers = new Map<
     string,
@@ -487,6 +519,7 @@ export class KnifeArenaEngine {
   private slideCd = 0;
   private slideDir = new THREE.Vector3();
   private dashTimer = 0;
+  private dashCd = 0;
   private dashDir = new THREE.Vector3();
   private throwCd = 0;
   private viewmodelRecoil = 0;
@@ -625,8 +658,8 @@ export class KnifeArenaEngine {
     this.isSoftwareGl = detectSoftwareRenderer(this.renderer.getContext());
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
+    this.renderer.toneMappingExposure = 0.96;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
@@ -639,8 +672,8 @@ export class KnifeArenaEngine {
     container.appendChild(canvas);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#8cb4dc');
-    this.scene.fog = new THREE.FogExp2('#9ebee0', 0.0046);
+    this.scene.background = new THREE.Color('#6b92bf');
+    this.scene.fog = new THREE.FogExp2('#7aa0c9', 0.0048);
 
     // Zero-dependency studio PMREM reflections so metallic & Fade blades gleam on every device
     try {
@@ -678,10 +711,56 @@ export class KnifeArenaEngine {
     if (!this.isSoftwareGl) {
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || window.innerHeight;
+      const pr = this.renderer.getPixelRatio();
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.28, 0.35, 0.9);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.22, 0.28, 0.98);
       this.composer.addPass(this.bloomPass);
+      this.cinemaPass = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          resolution: { value: new THREE.Vector2(Math.max(1, w * pr), Math.max(1, h * pr)) },
+          sharpness: { value: 0.18 },
+          contrast: { value: 1.06 },
+          saturation: { value: 1.12 },
+          vignette: { value: 0.2 },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform vec2 resolution;
+          uniform float sharpness;
+          uniform float contrast;
+          uniform float saturation;
+          uniform float vignette;
+          varying vec2 vUv;
+          void main() {
+            vec2 texel = 1.0 / resolution;
+            vec3 c = texture2D(tDiffuse, vUv).rgb;
+            vec3 blur = (
+              texture2D(tDiffuse, vUv + vec2(texel.x, 0.0)).rgb +
+              texture2D(tDiffuse, vUv - vec2(texel.x, 0.0)).rgb +
+              texture2D(tDiffuse, vUv + vec2(0.0, texel.y)).rgb +
+              texture2D(tDiffuse, vUv - vec2(0.0, texel.y)).rgb
+            ) * 0.25;
+            vec3 sharp = max(vec3(0.0), c + (c - blur) * sharpness);
+            // Richer contrast without lifting overall brightness
+            vec3 graded = max(vec3(0.0), (sharp - 0.5) * contrast + 0.49);
+            float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+            graded = mix(vec3(luma), graded, saturation);
+            float dist = distance(vUv, vec2(0.5));
+            float vig = 1.0 - smoothstep(0.45, 0.92, dist) * vignette;
+            gl_FragColor = vec4(max(vec3(0.0), graded * vig), 1.0);
+          }
+        `,
+      });
+      this.composer.addPass(this.cinemaPass);
       this.composer.addPass(new OutputPass());
       this.renderer.compile(this.scene, this.camera);
     }
@@ -700,15 +779,16 @@ export class KnifeArenaEngine {
   }
 
   private buildLighting(): void {
-    const hemi = new THREE.HemisphereLight('#d4e7ff', '#6b6a64', 0.9);
+    const hemi = new THREE.HemisphereLight('#b8d4f5', '#4e4d48', 0.72);
     hemi.position.set(0, 50, 0);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight('#ffe8bd', 1.75);
+    const sun = new THREE.DirectionalLight('#ffdca8', 1.65);
     sun.position.set(34, 48, 28);
     sun.castShadow = !this.isSoftwareGl;
-    sun.shadow.mapSize.width = 2048;
-    sun.shadow.mapSize.height = 2048;
+    const shadowSize = !this.isSoftwareGl && this.renderer.capabilities.maxTextureSize >= 4096 ? 4096 : 2048;
+    sun.shadow.mapSize.width = shadowSize;
+    sun.shadow.mapSize.height = shadowSize;
     sun.shadow.camera.near = 5;
     sun.shadow.camera.far = 140;
     const d = 52;
@@ -716,11 +796,11 @@ export class KnifeArenaEngine {
     sun.shadow.camera.right = d;
     sun.shadow.camera.top = d;
     sun.shadow.camera.bottom = -d;
-    sun.shadow.bias = -0.0005;
-    sun.shadow.normalBias = 0.03;
+    sun.shadow.bias = -0.00035;
+    sun.shadow.normalBias = 0.022;
     this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight('#93c5fd', 0.55);
+    const rim = new THREE.DirectionalLight('#7ab2f5', 0.68);
     rim.position.set(-28, 18, -32);
     this.scene.add(rim);
 
@@ -730,9 +810,9 @@ export class KnifeArenaEngine {
       side: THREE.BackSide,
       depthWrite: false,
       uniforms: {
-        topColor: { value: new THREE.Color('#2563a8') },
-        midColor: { value: new THREE.Color('#8ec2ee') },
-        horizonColor: { value: new THREE.Color('#eef2f6') },
+        topColor: { value: new THREE.Color('#1d4b88') },
+        midColor: { value: new THREE.Color('#6b9fd3') },
+        horizonColor: { value: new THREE.Color('#cfdbe8') },
         sunDir: { value: new THREE.Vector3(34, 48, 28).normalize() },
       },
       vertexShader: `
@@ -841,8 +921,20 @@ export class KnifeArenaEngine {
     this.duelArena = new DuelArenaRoom(this.textures);
     this.scene.add(this.duelArena.group);
 
+    // 4 Mode Spawn Portal Chambers at spawn plaza (Wave, Blitz, Boss Rush, 1v1 Friend Arena)
+    this.spawnRooms = new SpawnPortalRooms();
+    this.scene.add(this.spawnRooms.group);
+
+    // Knife Aiming Trajectory Guide Line
+    this.aimGuide = new AimGuideTrajectory();
+    this.scene.add(this.aimGuide.group);
+
     // 6 Automated Defense Gun Emplacements (deployed ONLY in Wave mode!)
-    this.guns = new GunEmplacements(this.save.gunLevel);
+    this.guns = new GunEmplacements(
+      this.save.gunLevel,
+      this.save.turretSkins,
+      this.save.turretBulletTypes
+    );
     this.guns.setVisible(false);
     this.scene.add(this.guns.group);
     this.guns.interactPositions.forEach((gp, idx) => {
@@ -864,6 +956,7 @@ export class KnifeArenaEngine {
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     const canvas = this.renderer.domElement;
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('pointerdown', this.handlePointerDown);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
@@ -905,6 +998,10 @@ export class KnifeArenaEngine {
     }
     if (this.bloomPass) {
       this.bloomPass.resolution.set(w, h);
+    }
+    if (this.cinemaPass) {
+      const pr = this.renderer.getPixelRatio();
+      this.cinemaPass.material.uniforms.resolution.value.set(Math.max(1, w * pr), Math.max(1, h * pr));
     }
   };
 
@@ -1009,9 +1106,11 @@ export class KnifeArenaEngine {
 
     if (e.repeat) return;
     if (code === 'KeyF') {
-      this.useStorm();
-    } else if (code === 'KeyQ') {
       this.useAbility();
+    } else if (code === 'KeyQ') {
+      this.useQuickDash();
+    } else if (code === 'KeyX') {
+      this.useStorm();
     } else if (code === 'KeyR') {
       this.repairAllWithR();
     } else if (code === 'KeyH') {
@@ -1255,6 +1354,7 @@ export class KnifeArenaEngine {
     if (!this.isMenusOpen()) {
       this.abilityCd = Math.max(0, this.abilityCd - dt);
       this.slideCd = Math.max(0, this.slideCd - dt);
+      this.dashCd = Math.max(0, this.dashCd - dt);
       this.buffWindwalkLeft = Math.max(0, this.buffWindwalkLeft - dt);
       this.buffBloodlustLeft = Math.max(0, this.buffBloodlustLeft - dt);
       this.buffRicochetLeft = Math.max(0, this.buffRicochetLeft - dt);
@@ -3060,6 +3160,17 @@ export class KnifeArenaEngine {
     this.showToast(`Meteor Rain impacted ${count} zones!`, '#f97316');
   }
 
+  public useQuickDash(): void {
+    if (this.isMenusOpen() || this.cutscene) return;
+    if (this.dashCd > 0) return;
+    const started = this.startDash(false, 1, 1);
+    if (started) {
+      this.dashCd = PLAYER_DASH_COOLDOWN;
+      this.spawnFxRing(this.playerPos, 2.0, '#38bdf8', 0.35);
+      this.emitSnapshot(true);
+    }
+  }
+
   private startDash(evolved = false, pMult = 1, rMult = 1): boolean {
     if (this.dashTimer > 0 || this.slideTimer > 0) return false;
     const moveZ = THREE.MathUtils.clamp(((this.keys.has('KeyS') ? 1 : 0) - (this.keys.has('KeyW') ? 1 : 0)) + this.touchMoveY, -1, 1);
@@ -3952,6 +4063,7 @@ export class KnifeArenaEngine {
     this.spawnAcc = 0;
     this.abilityCd = 0;
     this.slideCd = 0;
+    this.dashCd = 0;
     this.menuOpen = false;
     this.lockerOpen = false;
     this.shopOpen = false;
@@ -4587,6 +4699,7 @@ export class KnifeArenaEngine {
     this.resetPlayer();
     this.abilityCd = 0;
     this.slideCd = 0;
+    this.dashCd = 0;
     this.stormCharges = 0;
     this.killProgress = 0;
     this.skillKillXp = 0;
@@ -4619,6 +4732,38 @@ export class KnifeArenaEngine {
     this.recomputeEffectiveAccess();
     this.lastTime = performance.now();
     this.emitSnapshot(true);
+  }
+
+  public applyServerSave(serverSave: SaveData): void {
+    this.save = normalizeSaveData(serverSave);
+    this.save.quests = syncQuestPeriods(this.save.quests);
+    this.checkAndUnlockTitles(true);
+    this.integrityHash = this.computeSaveChecksum(this.save);
+    persistSave(this.save, this.accountKey);
+    this.refreshViewmodel();
+    this.refreshShowcase();
+    this.recomputeEffectiveAccess();
+    this.emitSnapshot(true);
+  }
+
+  public claimOfflineDailyLogin(): DailyLoginClaimResult | null {
+    const res = applyDailyLoginClaim(this.save, new Date());
+    if (!res) return null;
+    this.save = res.nextSave;
+    this.saveCurrentProgress();
+    sound.playCrateOpen(Math.max(0, Math.min(4, (res.claim.claimedDay >= 7 ? 4 : res.claim.claimedDay >= 5 ? 3 : 1))));
+    this.showToast(`Day ${res.claim.claimedDay} Bonus claimed! +${res.claim.coinsGranted.toLocaleString()} coins`, '#34d399');
+    this.emitSnapshot(true);
+    return res.claim;
+  }
+
+  public playDailyClaimFx(claim: DailyLoginClaimResult): void {
+    sound.unlock();
+    sound.playCrateOpen(claim.claimedDay >= 7 ? 4 : claim.claimedDay >= 5 ? 3 : claim.claimedDay >= 3 ? 2 : 1);
+    this.showToast(
+      `Day ${claim.claimedDay} Bonus: +${claim.coinsGranted.toLocaleString()}c & ${claim.cratesGranted.length} crate${claim.cratesGranted.length === 1 ? '' : 's'}!`,
+      '#34d399'
+    );
   }
 
   public setExternalModalOpen(open: boolean): void {
@@ -5143,6 +5288,7 @@ export class KnifeArenaEngine {
     this.guns?.repairAll();
     this.abilityCd = 0;
     this.slideCd = 0;
+    this.dashCd = 0;
     sound.playCrateOpen(2);
     this.adminMessage = 'Full HP, Armor, Defense Guns, and cooldowns restored!';
     this.saveCurrentProgress();
@@ -5173,9 +5319,84 @@ export class KnifeArenaEngine {
       }
       this.save.abilityUses[ab] = SKILL_MAX_USES;
     }
+    for (const td of TITLE_DEFS) {
+      if (!this.save.unlockedTitles.includes(td.id)) {
+        this.save.unlockedTitles.push(td.id);
+      }
+    }
+    for (const bd of BADGE_DEFS) {
+      if (!this.save.ownedBadges.includes(bd.id)) {
+        this.save.ownedBadges.push(bd.id);
+      }
+    }
+    this.save.platinumEmperor = true;
+    this.recomputeEffectiveAccess();
     if (!this.save.equippedAbility) this.save.equippedAbility = 'asura';
     sound.playCrateOpen(4);
-    this.adminMessage = 'Unlocked ALL skins, characters, skills (10/10 uses), +50,000 coins & 5 crates!';
+    this.adminMessage = 'Unlocked ALL 100 Titles, All Badges (Platinum Emperor), skins, characters, and skills!';
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
+  public adminUnlockAllTitles(): void {
+    if (!this.requireAdminCommand('unlockAll') && !this.requireAdminCommand('levels')) return;
+    sound.unlock();
+    let count = 0;
+    for (const td of TITLE_DEFS) {
+      if (!this.save.unlockedTitles.includes(td.id)) {
+        this.save.unlockedTitles.push(td.id);
+        count++;
+      }
+    }
+    this.recomputeEffectiveAccess();
+    sound.playCrateOpen(4);
+    this.adminMessage = `Unlocked ${count} new titles (${this.save.unlockedTitles.length}/${TITLE_DEFS.length} total)!`;
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
+  public adminUnlockAllBadges(): void {
+    if (!this.requireAdminCommand('unlockAll') && !this.requireAdminCommand('levels')) return;
+    sound.unlock();
+    let count = 0;
+    for (const bd of BADGE_DEFS) {
+      if (!this.save.ownedBadges.includes(bd.id)) {
+        this.save.ownedBadges.push(bd.id);
+        count++;
+      }
+    }
+    this.save.platinumEmperor = true;
+    this.recomputeEffectiveAccess();
+    sound.playCrateOpen(4);
+    this.adminMessage = `Unlocked ${count} badges & Platinum Emperor (${this.save.ownedBadges.length}/${BADGE_DEFS.length} total)!`;
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
+  public adminTestClaimDailyLogin(): void {
+    if (!this.requireAdminCommand('coins') && !this.requireAdminCommand('crates')) return;
+    sound.unlock();
+    const nextDay = ((this.save.dailyLogin.streak % 7) + 1);
+    this.save.dailyLogin.streak += 1;
+    this.save.dailyLogin.bestStreak = Math.max(this.save.dailyLogin.bestStreak, this.save.dailyLogin.streak);
+    this.save.dailyLogin.totalClaims += 1;
+    this.save.dailyLogin.lastClaimDay = '2099-01-01'; // bypass daily lockout for testing
+    this.save.coins += 500_000;
+    this.save.crates.push(3);
+    this.adminMessage = `Tested Daily Login Day ${nextDay} claim! Streak: ${this.save.dailyLogin.streak}, +500K coins & Legendary crate.`;
+    sound.playCrateOpen(3);
+    this.saveCurrentProgress();
+    this.emitSnapshot(true);
+  }
+
+  public adminSetDailyStreak(streak: number): void {
+    if (!this.requireAdminCommand('coins') && !this.requireAdminCommand('unlockAll')) return;
+    sound.unlock();
+    const s = Math.max(0, Math.min(100_000, Math.floor(streak)));
+    this.save.dailyLogin.streak = s;
+    this.save.dailyLogin.bestStreak = Math.max(this.save.dailyLogin.bestStreak, s);
+    this.adminMessage = `Set Daily Login Streak to ${s} days (Cycle Bonus multiplier active)!`;
+    sound.playCrateOpen(2);
     this.saveCurrentProgress();
     this.emitSnapshot(true);
   }
@@ -5399,6 +5620,12 @@ export class KnifeArenaEngine {
     this.useAbility();
   }
 
+  public triggerDash(): void {
+    if (this.isMenusOpen() || this.cutscene) return;
+    sound.unlock();
+    this.useQuickDash();
+  }
+
   public triggerInteract(): void {
     if (this.isMenusOpen() || this.cutscene) return;
     sound.unlock();
@@ -5519,6 +5746,7 @@ export class KnifeArenaEngine {
     const hasPlatBadge = this.save.platinumEmperor || this.save.ownedBadges.includes('platinum_emperor');
     const testerUnlockedByDivine =
       (hasPlatBadge && divProg.allUnlocked) || this.save.ownedBadges.includes('celestial_omnipotent');
+    const dailyEval = evaluateDailyLogin(this.save.dailyLogin);
 
     this.onSnapshot({
       health: this.playerHealth,
@@ -5565,6 +5793,7 @@ export class KnifeArenaEngine {
       asuraTimeLeft: this.asuraRunning ? Math.max(0, this.asuraActiveLeft) : 0,
       activeBuffText: buffTags.join(' · '),
       slideCooldown: this.slideCd,
+      dashCooldown: this.dashCd,
       doubleJumpCooldown: this.doubleJumpCd,
       controllerConnected: this.controllerConnected,
       promptText: npc ? npc.prompt : '',
@@ -5592,6 +5821,8 @@ export class KnifeArenaEngine {
       divineTitlesTotal: divProg.total,
       hasAllDivineTitles: divProg.allUnlocked,
       testerUnlockedByDivine,
+      dailyLogin: dailyEval.state,
+      dailyLoginClaimable: dailyEval.canClaim,
       ownedBadges: [...this.save.ownedBadges],
       badgeCoinMult: badgeMults.coinMult,
       badgeDmgMult: badgeMults.damageMult,

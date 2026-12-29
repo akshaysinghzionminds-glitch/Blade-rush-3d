@@ -11,15 +11,22 @@ function makeCanvas(w: number, h = w): [HTMLCanvasElement, CanvasRenderingContex
 export interface TexturePack {
   grass: THREE.CanvasTexture;
   courtyardStone: THREE.CanvasTexture;
+  courtyardStoneBump: THREE.CanvasTexture;
+  courtyardStoneRough: THREE.CanvasTexture;
   wallStone: THREE.CanvasTexture;
+  wallStoneBump: THREE.CanvasTexture;
   crateWood: THREE.CanvasTexture;
   asphalt: THREE.CanvasTexture;
+  asphaltBump: THREE.CanvasTexture;
   sidewalk: THREE.CanvasTexture;
+  sidewalkBump: THREE.CanvasTexture;
   facadeBrick: THREE.CanvasTexture;
   facadeGlass: THREE.CanvasTexture;
   facadeLimestone: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   arenaDeck: THREE.CanvasTexture;
+  arenaDeckBump: THREE.CanvasTexture;
+  arenaDeckRough: THREE.CanvasTexture;
   arenaTrim: THREE.CanvasTexture;
   sparkGlow: THREE.CanvasTexture;
   dispose: () => void;
@@ -308,32 +315,145 @@ export function createProceduralTextures(maxAnisotropy: number): TexturePack {
   const sparkGlow = new THREE.CanvasTexture(sg);
   sparkGlow.colorSpace = THREE.SRGBColorSpace;
 
+  // 12. Linear-Space Procedural Bump & Roughness Maps (adds crisp tactile depth without increasing brightness)
+  const makeLinearMap = (
+    canvas: HTMLCanvasElement,
+    repeatX: number,
+    repeatY: number
+  ): THREE.CanvasTexture => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+    tex.anisotropy = maxAnisotropy;
+    return tex;
+  };
+
+  // Cobblestone bump & roughness
+  const [cbB, cbBctx] = makeCanvas(512);
+  const [cbR, cbRctx] = makeCanvas(512);
+  cbBctx.fillStyle = '#303030';
+  cbBctx.fillRect(0, 0, 512, 512);
+  cbRctx.fillStyle = '#e8e8e8';
+  cbRctx.fillRect(0, 0, 512, 512);
+  for (let y = 0; y < 512; y += tile) {
+    const off = (y / tile) % 2 === 0 ? 0 : tile * 0.5;
+    for (let x = -tile; x < 512; x += tile) {
+      const hVal = 175 + Math.round((Math.random() - 0.5) * 44);
+      const rVal = 158 + Math.round((Math.random() - 0.5) * 40);
+      cbBctx.fillStyle = `rgb(${hVal},${hVal},${hVal})`;
+      cbBctx.fillRect(x + off + 3, y + 3, tile - 6, tile - 6);
+      cbRctx.fillStyle = `rgb(${rVal},${rVal},${rVal})`;
+      cbRctx.fillRect(x + off + 3, y + 3, tile - 6, tile - 6);
+      for (let k = 0; k < 14; k++) {
+        const g = Math.random() > 0.5 ? 215 : 120;
+        cbBctx.fillStyle = `rgba(${g},${g},${g},0.28)`;
+        cbBctx.fillRect(x + off + 4 + Math.random() * (tile - 8), y + 4 + Math.random() * (tile - 8), 3, 3);
+      }
+    }
+  }
+  const courtyardStoneBump = makeLinearMap(cbB, 9, 9);
+  const courtyardStoneRough = makeLinearMap(cbR, 9, 9);
+
+  // Wall stone bump
+  const [wsB, wsBctx] = makeCanvas(512);
+  wsBctx.fillStyle = '#2a2a2a';
+  wsBctx.fillRect(0, 0, 512, 512);
+  for (let r = 0; r < rows; r++) {
+    const offset = r % 2 === 0 ? 0 : 48;
+    for (let x = -64; x < 512; x += 96) {
+      const v = 185 + Math.round((Math.random() - 0.5) * 45);
+      wsBctx.fillStyle = `rgb(${v},${v},${v})`;
+      wsBctx.fillRect(x + offset + 4, r * rowH + 4, 88, rowH - 8);
+    }
+  }
+  const wallStoneBump = makeLinearMap(wsB, 4, 1);
+
+  // Asphalt micro-aggregate bump
+  const [asB, asBctx] = makeCanvas(512);
+  asBctx.fillStyle = '#707070';
+  asBctx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 10000; i++) {
+    const v = 50 + Math.floor(Math.random() * 170);
+    asBctx.fillStyle = `rgb(${v},${v},${v})`;
+    asBctx.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
+  }
+  const asphaltBump = makeLinearMap(asB, 16, 16);
+
+  // Sidewalk expansion-joint bump
+  const [swB, swBctx] = makeCanvas(256);
+  swBctx.fillStyle = '#383838';
+  swBctx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 64) {
+    for (let x = 0; x < 256; x += 64) {
+      const v = 190 + Math.round((Math.random() - 0.5) * 26);
+      swBctx.fillStyle = `rgb(${v},${v},${v})`;
+      swBctx.fillRect(x + 3, y + 3, 58, 58);
+    }
+  }
+  const sidewalkBump = makeLinearMap(swB, 8, 8);
+
+  // Arena deck plate bump & roughness
+  const [adB, adBctx] = makeCanvas(512);
+  const [adR, adRctx] = makeCanvas(512);
+  adBctx.fillStyle = '#282828';
+  adBctx.fillRect(0, 0, 512, 512);
+  adRctx.fillStyle = '#888888';
+  adRctx.fillRect(0, 0, 512, 512);
+  for (let y = 0; y < 512; y += 64) {
+    for (let x = 0; x < 512; x += 64) {
+      adBctx.fillStyle = '#d0d0d0';
+      adBctx.fillRect(x + 3, y + 3, 58, 58);
+      adBctx.fillStyle = '#a0a0a0';
+      adBctx.fillRect(x + 10, y + 10, 44, 44);
+      const checker = ((x + y) / 64) % 2 === 0;
+      adRctx.fillStyle = checker ? '#525252' : '#787878';
+      adRctx.fillRect(x + 3, y + 3, 58, 58);
+    }
+  }
+  const arenaDeckBump = makeLinearMap(adB, 10, 10);
+  const arenaDeckRough = makeLinearMap(adR, 10, 10);
+
   return {
     grass,
     courtyardStone,
+    courtyardStoneBump,
+    courtyardStoneRough,
     wallStone,
+    wallStoneBump,
     crateWood,
     asphalt,
+    asphaltBump,
     sidewalk,
+    sidewalkBump,
     facadeBrick,
     facadeGlass,
     facadeLimestone,
     contactShadow,
     arenaDeck,
+    arenaDeckBump,
+    arenaDeckRough,
     arenaTrim,
     sparkGlow,
     dispose: () => {
       grass.dispose();
       courtyardStone.dispose();
+      courtyardStoneBump.dispose();
+      courtyardStoneRough.dispose();
       wallStone.dispose();
+      wallStoneBump.dispose();
       crateWood.dispose();
       asphalt.dispose();
+      asphaltBump.dispose();
       sidewalk.dispose();
+      sidewalkBump.dispose();
       facadeBrick.dispose();
       facadeGlass.dispose();
       facadeLimestone.dispose();
       contactShadow.dispose();
       arenaDeck.dispose();
+      arenaDeckBump.dispose();
+      arenaDeckRough.dispose();
       arenaTrim.dispose();
       sparkGlow.dispose();
     },

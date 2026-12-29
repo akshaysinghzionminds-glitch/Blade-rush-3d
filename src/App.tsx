@@ -29,6 +29,7 @@ import {
   UserCheck,
   Eye,
   Trophy,
+  Gift,
 } from 'lucide-react';
 import { GuestAuthModal } from './components/GuestAuthModal';
 import { RoomsModal } from './components/RoomsModal';
@@ -40,15 +41,19 @@ import { MobileControls } from './components/MobileControls';
 import { GuideBenModal } from './components/GuideBenModal';
 import { LiveTrackerModal } from './components/LiveTrackerModal';
 import { ProgressionModal } from './components/ProgressionModal';
+import { DailyLoginModal } from './components/DailyLoginModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { type DailyLoginClaimResult } from './game/dailyLogin';
 import { getBadgeById, getBadgeStatus } from './game/progression';
 import { detectMobileDevice } from './game/mobileInput';
 import {
+  ApiRequestError,
   buildOfflineAccess,
   fetchCurrentSession,
   flushOfflineSaveQueue,
   isBackendUnavailableMode,
   logoutGuestAccount,
+  probeBackendHealth,
   syncAccountSave,
   type GuestAccessState,
   type GuestAccount,
@@ -63,6 +68,8 @@ import {
   AntiCheatRecord,
   BanEntryDoc,
   banTargetId,
+  claimDailyLoginBonus,
+  buyNextDayLoginReward,
   closeRoom,
   createMultiplayerRoom,
   fetchAdminLivePlayers,
@@ -71,6 +78,7 @@ import {
   leaveRoom,
   listAdminGrants,
   listBans,
+  listRegisteredAccounts,
   listWorldwideRooms,
   LivePlayerTelemetry,
   MemberStatus,
@@ -78,6 +86,7 @@ import {
   PlayerTrackingRealtimeClient,
   pushMyPresence,
   PvpRealtimeClient,
+  RegisteredAccountDoc,
   revokeAdminByKey,
   RoomDoc,
   RoomMemberDoc,
@@ -153,6 +162,7 @@ export default function App() {
     ...ADMIN_ROLE_PRESETS.helper.permissions,
   ]);
   const [adminGrants, setAdminGrants] = useState<AdminGrantDoc[]>([]);
+  const [registeredAccounts, setRegisteredAccounts] = useState<RegisteredAccountDoc[]>([]);
   const [adminManageMsg, setAdminManageMsg] = useState('');
   const [bansList, setBansList] = useState<BanEntryDoc[]>([]);
   const [banTargetInput, setBanTargetInput] = useState('');
@@ -177,7 +187,14 @@ export default function App() {
   const [trackerOpen, setTrackerOpen] = useState(false);
   const [trackWsConnected, setTrackWsConnected] = useState(false);
   const [beingWatched, setBeingWatched] = useState(false);
+  const [backendOnline, setBackendOnline] = useState<boolean>(() => !isBackendUnavailableMode());
   const [localPreviewPlayer, setLocalPreviewPlayer] = useState<LivePlayerTelemetry | null>(null);
+  const [topBarPanelOpen, setTopBarPanelOpen] = useState(false);
+  const [dailyOpen, setDailyOpen] = useState(false);
+  const [dailyBusy, setDailyBusy] = useState(false);
+  const [dailyError, setDailyError] = useState('');
+  const [dailyLastClaim, setDailyLastClaim] = useState<DailyLoginClaimResult | null>(null);
+  const dailyAutoShownForRef = useRef<string | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const dirtySaveRef = useRef(false);
   const pvpClientRef = useRef<PvpRealtimeClient | null>(null);
@@ -217,7 +234,14 @@ export default function App() {
     dirtySaveRef.current = false;
     try {
       await syncAccountSave(eng.cloneSaveSnapshot(), false);
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.banned) {
+        setIsBanned(true);
+        setBanReason(err.banReason || err.message);
+        setTrackerOpen(false);
+        setSpectatedPlayerKey(null);
+        return;
+      }
       dirtySaveRef.current = true;
     }
   };
@@ -337,16 +361,23 @@ export default function App() {
       }
       if (access.isSuperAdmin || access.isCoOwner) {
         try {
-          const [grants, bans] = await Promise.all([listAdminGrants(), listBans()]);
+          const [grants, bans, accounts] = await Promise.all([
+            listAdminGrants(),
+            listBans(),
+            listRegisteredAccounts(),
+          ]);
           setAdminGrants(grants);
           setBansList(bans);
+          setRegisteredAccounts(accounts);
         } catch {
           setAdminGrants([]);
           setBansList([]);
+          setRegisteredAccounts([]);
         }
       } else {
         setAdminGrants([]);
         setBansList([]);
+        setRegisteredAccounts([]);
       }
     }, fallbackAccess);
     return () => {
@@ -449,12 +480,72 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [inPvpActive]);
 
-  // Inform game engine when Guest Gate, Rooms modal, Live Tracker, or ban overlay is open
+  // Inform game engine when Guest Gate, Rooms modal, Daily Login, Live Tracker, or ban overlay is open
   useEffect(() => {
     engineRef.current?.setExternalModalOpen(
-      !guestAccount || roomsOpen || isBanned || trackerOpen || Boolean(spectatedPlayerKey)
+      !guestAccount || roomsOpen || isBanned || trackerOpen || dailyOpen || topBarPanelOpen || Boolean(spectatedPlayerKey)
     );
-  }, [guestAccount, roomsOpen, isBanned, trackerOpen, spectatedPlayerKey]);
+  }, [guestAccount, roomsOpen, isBanned, trackerOpen, dailyOpen, topBarPanelOpen, spectatedPlayerKey]);
+
+  // Auto-open Daily Login Bonus once per signed-in account when today's reward is claimable
+  useEffect(() => {
+    if (!guestAccount || isBanned || !hud) return;
+    if (dailyAutoShownForRef.current === guestAccount.usernameKey) return;
+    if (hud.dailyLoginClaimable) {
+      dailyAutoShownForRef.current = guestAccount.usernameKey;
+      setDailyError('');
+      setDailyLastClaim(null);
+      setDailyOpen(true);
+    }
+  }, [guestAccount, isBanned, hud?.dailyLoginClaimable]);
+
+  const handleClaimDailyLogin = async (): Promise<DailyLoginClaimResult | null> => {
+    if (dailyBusy) return null;
+    setDailyBusy(true);
+    setDailyError('');
+    try {
+      if (!backendOnline) {
+        const offlineClaim = engineRef.current?.claimOfflineDailyLogin() ?? null;
+        if (offlineClaim) {
+          setDailyLastClaim(offlineClaim);
+          return offlineClaim;
+        }
+        setDailyError("Already claimed today's bonus! Come back tomorrow (UTC).");
+        return null;
+      }
+      const res = await claimDailyLoginBonus();
+      engineRef.current?.applyServerSave(res.save);
+      engineRef.current?.playDailyClaimFx(res.claim);
+      if (res.offlineOnly) {
+        setDailyError('Saved on this device only — reconnect to the live server to sync your streak across devices.');
+      }
+      setDailyLastClaim(res.claim);
+      return res.claim;
+    } catch (err) {
+      setDailyError(err instanceof Error ? err.message : 'Could not claim daily login bonus.');
+      return null;
+    } finally {
+      setDailyBusy(false);
+    }
+  };
+
+  const handleBuyNextDailyLogin = async (): Promise<DailyLoginClaimResult | null> => {
+    if (dailyBusy) return null;
+    setDailyBusy(true);
+    setDailyError('');
+    try {
+      const res = await buyNextDayLoginReward();
+      engineRef.current?.applyServerSave(res.save);
+      engineRef.current?.playDailyClaimFx(res.claim);
+      setDailyLastClaim(res.claim);
+      return res.claim;
+    } catch (err) {
+      setDailyError(err instanceof Error ? err.message : 'Could not buy next daily reward.');
+      return null;
+    } finally {
+      setDailyBusy(false);
+    }
+  };
 
   // Global [V] shortcut for Owner / Co-Owner / Admin to open Live Player Tracker & Vision
   useEffect(() => {
@@ -480,9 +571,31 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [guestAccount, isBanned, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminRole]);
 
+  // Keep backendOnline status reactive so Live Viewer auto-recovers from transient disconnects
+  useEffect(() => {
+    if (!guestAccount || isBanned) return;
+    let cancelled = false;
+    const check = async () => {
+      const ok = await probeBackendHealth();
+      if (!cancelled) {
+        setBackendOnline(ok);
+      }
+    };
+    void check();
+    const timer = window.setInterval(() => {
+      if (!backendOnline || trackerOpen) {
+        void check();
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [guestAccount, isBanned, backendOnline, trackerOpen]);
+
   // Connect real-time /ws/track WebSocket for presence, anti-cheat & live POV streaming
   useEffect(() => {
-    if (!guestAccount || isBanned || isBackendUnavailableMode()) {
+    if (!guestAccount || isBanned || !backendOnline) {
       trackClientRef.current?.disconnect();
       trackClientRef.current = null;
       setTrackWsConnected(false);
@@ -566,14 +679,14 @@ export default function App() {
       setBeingWatched(false);
       engineRef.current?.setVisionHighRate(false);
     };
-  }, [guestAccount, isBanned]);
+  }, [guestAccount, isBanned, backendOnline]);
 
   // Send periodic telemetry + live first-person vision frame & anti-cheat heartbeat
   // Streams at ~4.5 FPS via WebSocket when an Owner/Co-Owner is watching this player
   useEffect(() => {
     if (!guestAccount || isBanned) return;
     let cancelled = false;
-    const isLocalMode = isBackendUnavailableMode();
+    const isLocalMode = !backendOnline;
     const pushTelemetry = async () => {
       const eng = engineRef.current;
       if (!eng || cancelled) return;
@@ -649,10 +762,14 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [guestAccount, isBanned, beingWatched, trackerOpen, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminRole]);
+  }, [guestAccount, isBanned, backendOnline, beingWatched, trackerOpen, hud?.isSuperAdmin, hud?.isCoOwner, hud?.adminRole]);
 
   // Subscribe to real-time player roster & active target POV stream for Owner / Co-Owner / Admin
-  const defaultWatchKey = livePlayersList[0]?.usernameKey ?? null;
+  const defaultWatchKey =
+    livePlayersList.find((p) => guestAccount && p.usernameKey !== guestAccount.usernameKey && (p.mode !== 'lobby' || p.status === 'playing'))?.usernameKey ??
+    livePlayersList.find((p) => guestAccount && p.usernameKey !== guestAccount.usernameKey)?.usernameKey ??
+    livePlayersList[0]?.usernameKey ??
+    null;
   const effectiveWatchTarget = spectatedPlayerKey ?? (trackerOpen ? defaultWatchKey : null);
   useEffect(() => {
     const canViewVision = Boolean(
@@ -662,7 +779,7 @@ export default function App() {
       guestAccount &&
         !isBanned &&
         canViewVision &&
-        !isBackendUnavailableMode() &&
+        backendOnline &&
         (hud?.adminOpen || trackerOpen || spectatedPlayerKey)
     );
     trackClientRef.current?.setSubscription(activeWatch, activeWatch ? effectiveWatchTarget : null);
@@ -697,6 +814,7 @@ export default function App() {
     hud?.isCoOwner,
     hud?.adminRole,
     hud?.adminOpen,
+    backendOnline,
     trackerOpen,
     spectatedPlayerKey,
     effectiveWatchTarget,
@@ -934,19 +1052,43 @@ export default function App() {
     setAdminGrantPerms([...ADMIN_ROLE_PRESETS[role].permissions]);
   };
 
-  const handleGrantAdmin = async () => {
+  const refreshAdminStaffData = async () => {
     try {
-      if (adminGrantPerms.length === 0) {
+      const [grants, bans, accounts] = await Promise.all([
+        listAdminGrants(),
+        listBans(),
+        listRegisteredAccounts(),
+      ]);
+      setAdminGrants(grants);
+      setBansList(bans);
+      setRegisteredAccounts(accounts);
+    } catch {
+      // Keep current state on transient error
+    }
+  };
+
+  const handleGrantAdmin = async (rawName?: string, roleOverride?: AdminRole, permsOverride?: AdminCommand[]) => {
+    try {
+      const targetName = (rawName ?? adminGrantUsername).trim();
+      const targetRole = roleOverride ?? adminGrantRole;
+      const targetPerms = permsOverride ?? adminGrantPerms;
+      if (!targetName) {
+        setAdminManageMsg('Enter or click a player username to grant powers.');
+        return;
+      }
+      if (targetPerms.length === 0) {
         setAdminManageMsg('Select at least one command to grant.');
         return;
       }
-      const created = await grantAdminByUsername(adminGrantUsername, adminGrantPerms, adminGrantRole);
+      const created = await grantAdminByUsername(targetName, targetPerms, targetRole);
       setAdminGrants((prev) => [
         ...prev.filter((g) => g.usernameKey !== created.usernameKey),
         created,
       ]);
-      setAdminGrantUsername('');
-      selectGrantRolePreset('helper');
+      if (!rawName) {
+        setAdminGrantUsername('');
+        selectGrantRolePreset('helper');
+      }
       const preset = ADMIN_ROLE_PRESETS[created.role];
       if (created.offlineOnly) {
         setAdminManageMsg(
@@ -961,6 +1103,7 @@ export default function App() {
           `Granted ${preset.label} (${preset.powerPct}% · ${created.permissions.length} cmds) to ${created.username} — applied live!`
         );
       }
+      if (!created.offlineOnly) void refreshAdminStaffData();
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not grant commands.');
     }
@@ -1057,6 +1200,7 @@ export default function App() {
       } else {
         setAdminManageMsg(`Banned guest user ${entry.targetValue} — disconnected and blocked live!`);
       }
+      if (!entry.offlineOnly) void refreshAdminStaffData();
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not ban user.');
     }
@@ -1067,6 +1211,7 @@ export default function App() {
       await unbanByKey(banKey);
       setBansList((prev) => prev.filter((b) => b.banKey !== banKey));
       setAdminManageMsg(`Unbanned ${value}.`);
+      void refreshAdminStaffData();
     } catch (err) {
       setAdminManageMsg(err instanceof Error ? err.message : 'Could not unban user.');
     }
@@ -1107,10 +1252,12 @@ export default function App() {
     !hud.progressionOpen &&
     !hud.adminOpen &&
     !roomsOpen &&
+    !dailyOpen &&
     !trackerOpen &&
+    !topBarPanelOpen &&
     !spectatedPlayerKey;
 
-  const isLocalTrackerPreview = isBackendUnavailableMode();
+  const isLocalTrackerPreview = !backendOnline;
   const trackerPlayers = isLocalTrackerPreview
     ? localPreviewPlayer
       ? [localPreviewPlayer]
@@ -1269,20 +1416,22 @@ export default function App() {
             </div>
           )}
           <div className="text-[11px] sm:text-sm font-medium text-slate-100 font-mono-num">
-            Storm{touchControlsOn ? '' : ' [F]'}: {hud.stormCharges} · {hud.killProgress}/{hud.killsPerStorm}
+            Storm{touchControlsOn ? '' : ' [X]'}: {hud.stormCharges} · {hud.killProgress}/{hud.killsPerStorm}
           </div>
           <div className="text-[11px] sm:text-sm font-medium text-slate-100 font-mono-num truncate">
             {hud.equippedAbility
-              ? `${hud.skillEvolvedName || ABILITIES[hud.equippedAbility].name} (Lv.${hud.skillLevel}): ${
+              ? `${hud.skillEvolvedName || ABILITIES[hud.equippedAbility].name}${touchControlsOn ? '' : ' [F]'} (Lv.${hud.skillLevel}): ${
                   hud.abilityCooldown <= 0 ? 'Ready' : `${hud.abilityCooldown.toFixed(1)}s`
                 } (${hud.abilityUsesLeft}/${hud.abilityMaxUses})`
-              : `Skill: None (Lv.${hud.skillLevel})`}
+              : `Skill${touchControlsOn ? '' : ' [F]'}: None (Lv.${hud.skillLevel})`}
             {hud.skillEvolutionTier > 0 && (
               <span className="ml-1.5 px-1.5 py-0.5 rounded bg-fuchsia-600/80 border border-fuchsia-300/60 text-[10px] font-bold text-white">
                 {getSkillEvolutionTierLabel(hud.skillEvolutionTier)}
               </span>
             )}
             <span className="hidden sm:inline">
+              <span className="mx-2 text-white/40">·</span>
+              Dash [Q]: {hud.dashCooldown <= 0 ? 'Ready' : `${hud.dashCooldown.toFixed(1)}s`}
               <span className="mx-2 text-white/40">·</span>
               2× Jump: {hud.doubleJumpCooldown <= 0 ? 'Ready' : `${hud.doubleJumpCooldown.toFixed(1)}s`}
               <span className="mx-2 text-white/40">·</span>
@@ -1336,206 +1485,246 @@ export default function App() {
         </div>
       )}
 
-      {/* Top-Right Coins & Quick Utility Buttons */}
+      {/* Top-Right Coins & Streamlined Utility Bar */}
       {hud && guestAccount && !isBanned && (
-        <div className="fixed top-2 right-2 sm:top-4 sm:right-4 z-20 flex flex-wrap justify-end items-center gap-1 sm:gap-1.5 max-w-[54vw] lg:max-w-none">
-          <div
-            className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/80 border border-emerald-400/35 text-emerald-200 font-mono-num text-[11px] sm:text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
-            data-testid="guest-account-badge"
-            title={`Signed in as guest: ${guestAccount.username}`}
-          >
-            <UserCheck className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-            <span className="max-w-[96px] sm:max-w-[140px] truncate">{guestAccount.username}</span>
-            {guestAccount.isOwner && (
-              <span className="hidden md:inline text-amber-300 font-bold">· Owner</span>
-            )}
+        <div className="fixed top-2 right-2 sm:top-4 sm:right-4 z-20 flex items-center gap-1.5">
+          <div className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/75 border border-white/15 text-amber-300 font-mono-num text-[11px] sm:text-sm font-semibold whitespace-nowrap shadow">
+            {hud.coins.toLocaleString()} <span className="hidden sm:inline">coins</span>
           </div>
-          {hud.equippedTitleName && (
-            <div
-              className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/85 border border-white/20 text-[11px] sm:text-xs font-extrabold whitespace-nowrap"
-              style={{ color: hud.equippedTitleColor }}
-              title={`Equipped Title: ${hud.equippedTitleName}`}
-            >
-              {hud.equippedTitleName}
-            </div>
-          )}
-          {hud.save.platinumEmperor && (
-            <div
-              className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-gradient-to-r from-slate-200 via-sky-200 to-amber-200 text-slate-950 font-display text-[11px] sm:text-xs font-bold flex items-center gap-1 shadow whitespace-nowrap"
-              title="Platinum Emperor: 5× Coins · Boosted Luck · 24% Crate Drops · 15% Admin (Tester 25% with all 8 Divine Titles)"
-            >
-              <Crown className="w-3.5 h-3.5 text-amber-700" />
-              <span className="hidden md:inline">
-                {hud.testerUnlockedByDivine ? 'Tester · 25%' : `Emperor · ${hud.badgeCoinMult}×`}
-              </span>
-            </div>
-          )}
-          <PWAInstallButton />
-          <div className="px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/75 border border-white/15 text-amber-300 font-mono-num text-[11px] sm:text-sm font-semibold whitespace-nowrap">
-            {hud.coins.toLocaleString()} <span className="hidden lg:inline">coins</span>
-          </div>
+
           <button
             type="button"
             onClick={() => engineRef.current?.openShop()}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-sky-600/90 hover:bg-sky-500 border border-sky-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-sky-600/90 hover:bg-sky-500 border border-sky-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shadow cursor-pointer"
             title="Open Upgrades & Repair Shop (U)"
           >
-            <Shield className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="hidden lg:inline">Upgrades [U]</span>
-            <span className="hidden sm:inline lg:hidden">Shop</span>
+            <Shield className="w-3.5 h-3.5" />
+            <span>Upgrades [U]</span>
           </button>
+
           <button
             type="button"
             data-testid="open-progression-btn"
             onClick={() => engineRef.current?.openProgression()}
-            className="flex items-center gap-1 sm:gap-1.5 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-amber-500/95 hover:bg-amber-400 border border-amber-200/80 text-slate-950 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-amber-500/95 hover:bg-amber-400 border border-amber-200/80 text-slate-950 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shadow cursor-pointer"
             title="Quests, 100 Titles & Badges [J]"
           >
-            <Trophy className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="sm:hidden">Quests</span>
-            <span className="hidden sm:inline">Quests [J]</span>
+            <Trophy className="w-3.5 h-3.5" />
+            <span>Quests [J]</span>
             {hud.claimableQuestCount > 0 && (
-              <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+              <span className="rounded bg-emerald-600 px-1 py-0.5 text-[9px] font-extrabold text-white">
                 {hud.claimableQuestCount}
               </span>
             )}
           </button>
+
           <button
             type="button"
-            data-testid="open-guide-ben-btn"
-            onClick={() => engineRef.current?.openGuide()}
-            className="flex items-center gap-1 sm:gap-1.5 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-cyan-600/95 hover:bg-cyan-500 border border-cyan-300/70 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Guide Ben [B]: PC, Laptop, Controller & Mobile Help"
-          >
-            <HelpCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="sm:hidden">Guide</span>
-            <span className="hidden sm:inline">Guide Ben [B]</span>
-          </button>
-          <button
-            type="button"
+            data-testid="open-daily-login-btn"
             onClick={() => {
-              setLockerInitialTab('chests');
-              engineRef.current?.openLocker();
+              setDailyError('');
+              setDailyOpen(true);
             }}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/75 hover:bg-slate-900/90 border border-white/15 text-white text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Open Crates & Locker"
+            className={`flex items-center gap-1 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded border text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shadow cursor-pointer ${
+              hud.dailyLoginClaimable
+                ? 'bg-emerald-500/95 hover:bg-emerald-400 border-emerald-200 text-slate-950 animate-pulse'
+                : 'bg-slate-950/80 hover:bg-slate-900 border-white/15 text-emerald-200'
+            }`}
+            title="Daily Login Bonus"
           >
-            <Package className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-400" />
-            <span className="hidden lg:inline">Locker</span>
-            {hud.save.crates.length > 0 && (
-              <span className="font-mono-num text-amber-300">({hud.save.crates.length})</span>
+            <Gift className="w-3.5 h-3.5" />
+            <span>Daily</span>
+            {hud.dailyLoginClaimable && (
+              <span className="w-2 h-2 rounded-full bg-amber-200 animate-ping" />
             )}
           </button>
+
           <button
             type="button"
-            onClick={handleOpenRooms}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-indigo-600/90 hover:bg-indigo-500 border border-indigo-300/50 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Multiplayer Rooms"
+            data-testid="open-top-menu-panel-btn"
+            onClick={() => setTopBarPanelOpen(true)}
+            className="flex items-center gap-1 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded bg-slate-900 hover:bg-slate-800 border border-white/25 text-white text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shadow cursor-pointer"
+            title="More Options & Menu"
           >
-            <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="hidden lg:inline">
-              {activeRoom
-                ? `${activeRoom.roomCode} (${roomMembers.filter((m) => m.status === 'approved').length})`
-                : 'Rooms'}
-            </span>
+            <Sliders className="w-3.5 h-3.5 text-cyan-300" />
+            <span>More</span>
           </button>
-          <button
-            type="button"
-            data-testid="toggle-touch-btn"
-            onClick={() => setTouchControlsOn((prev) => !prev)}
-            className={`p-1.5 sm:p-2 rounded border transition-colors cursor-pointer ${
-              touchControlsOn
-                ? 'bg-emerald-500/90 border-emerald-200 text-slate-950'
-                : 'bg-slate-950/75 hover:bg-slate-900/90 border-white/15 text-slate-200'
-            }`}
-            title={touchControlsOn ? 'Hide mobile touch controls' : 'Show mobile touch controls'}
-            aria-label="Toggle touch controls"
-          >
-            <Gamepad2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-          </button>
-          <button
-            type="button"
-            data-testid="guest-logout-btn"
-            onClick={handleSignOut}
-            className="flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-slate-950/75 hover:bg-slate-900/90 border border-white/15 text-rose-200 hover:text-white text-xs sm:text-sm font-medium transition-colors cursor-pointer"
-            title={`Switch or log out of ${guestAccount.username}`}
-          >
-            <LogOut className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="hidden xl:inline">Switch</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => engineRef.current?.toggleMute()}
-            className="p-1.5 sm:p-2 rounded bg-slate-950/75 hover:bg-slate-900/90 border border-white/15 text-white transition-colors cursor-pointer"
-            title={hud.muted ? 'Unmute audio' : 'Mute audio'}
-          >
-            {hud.muted ? <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
-          </button>
-          {hud.adminAuthorized && (hud.isSuperAdmin || hud.isCoOwner || hud.adminRole === 'admin') && (
-            <button
-              type="button"
-              data-testid="open-live-tracker-btn"
-              onClick={() => {
-                setTrackerOpen(true);
-              }}
-              className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-emerald-600/90 hover:bg-emerald-500 border border-emerald-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title="Track Playing Players & Live First-Person Vision [V]"
-            >
-              <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              <span className="hidden lg:inline">
-                Track [V]{trackerPlayers.length > 0 ? ` (${trackerPlayers.length})` : ''}
-              </span>
-            </button>
-          )}
-          {hud.adminAuthorized && (
-            <button
-              type="button"
-              onClick={() => engineRef.current?.openAdmin()}
-              className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-violet-600/90 hover:bg-violet-500 border border-violet-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title={
-                hud.adminRole === 'helper'
-                  ? 'Open Tester Panel (G)'
-                  : hud.adminRole === 'emperor'
-                    ? 'Open Emperor Perks (G)'
-                    : 'Open Admin Access Panel (G)'
-              }
-            >
-              <ShieldAlert className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              <span className="hidden lg:inline">
-                {hud.isSuperAdmin
-                  ? 'Owner [G]'
-                  : hud.isCoOwner
-                    ? 'Co-Owner [G]'
-                    : hud.adminRole === 'helper'
-                      ? 'Tester [G]'
-                      : hud.adminRole === 'emperor'
-                        ? 'Emperor [G]'
-                        : 'Admin [G]'}
-              </span>
-            </button>
-          )}
-          <button
-            type="button"
-            data-testid="open-custom-skin-btn"
-            onClick={() => {
-              setLockerInitialTab('loadout');
-              engineRef.current?.openLocker();
-            }}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-purple-600/85 hover:bg-purple-500 border border-purple-300/60 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Create Your Custom Character Skin"
-          >
-            <Shirt className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="hidden lg:inline">My Skin</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => engineRef.current?.openMenu('Choose one of the 4 game modes')}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded bg-amber-500/90 hover:bg-amber-400 border border-amber-300 text-slate-950 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Choose Mode (P)"
-          >
-            <Menu className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span className="hidden lg:inline">Modes [P]</span>
-          </button>
+        </div>
+      )}
+
+      {/* Sliding More Options Panel / Modal */}
+      {topBarPanelOpen && guestAccount && !isBanned && hud && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-3 sm:p-4"
+          data-testid="top-bar-menu-panel"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-slate-950/98 border border-white/20 p-5 text-white shadow-2xl flex flex-col gap-4">
+            <div className="flex items-center justify-between pb-3 border-b border-white/10">
+              <div>
+                <h3 className="font-display text-lg font-bold text-white">More Options &amp; Menu</h3>
+                <p className="text-xs text-slate-400">
+                  Signed in as <span className="text-emerald-300 font-semibold">{guestAccount.username}</span>
+                  {guestAccount.isOwner ? ' · Owner' : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTopBarPanelOpen(false)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTopBarPanelOpen(false);
+                  setLockerInitialTab('chests');
+                  engineRef.current?.openLocker();
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-left text-xs font-bold text-white transition-colors cursor-pointer"
+              >
+                <Package className="w-4 h-4 text-amber-400 shrink-0" />
+                <div>
+                  <div>Locker &amp; Crates</div>
+                  <div className="text-[10px] font-normal text-slate-400">
+                    {hud.save.crates.length} crate(s) in stock
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTopBarPanelOpen(false);
+                  handleOpenRooms();
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-left text-xs font-bold text-white transition-colors cursor-pointer"
+              >
+                <Users className="w-4 h-4 text-indigo-400 shrink-0" />
+                <div>
+                  <div>Multiplayer Rooms</div>
+                  <div className="text-[10px] font-normal text-slate-400">
+                    {activeRoom ? `Room ${activeRoom.roomCode}` : 'Browse rooms'}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTopBarPanelOpen(false);
+                  engineRef.current?.openGuide();
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-left text-xs font-bold text-white transition-colors cursor-pointer"
+              >
+                <HelpCircle className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div>
+                  <div>Guide Ben [B]</div>
+                  <div className="text-[10px] font-normal text-slate-400">Controls &amp; tips help</div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTopBarPanelOpen(false);
+                  setTouchControlsOn((prev) => !prev);
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-left text-xs font-bold text-white transition-colors cursor-pointer"
+              >
+                <Gamepad2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div>
+                  <div>Touch Controls</div>
+                  <div className="text-[10px] font-normal text-slate-400">
+                    {touchControlsOn ? 'Currently Enabled' : 'Currently Hidden'}
+                  </div>
+                </div>
+              </button>
+
+              {hud.adminAuthorized && (hud.isSuperAdmin || hud.isCoOwner || hud.adminRole === 'admin') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTopBarPanelOpen(false);
+                    setTrackerOpen(true);
+                  }}
+                  className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-500/40 text-left text-xs font-bold text-emerald-200 transition-colors cursor-pointer"
+                >
+                  <Eye className="w-4 h-4 text-emerald-300 shrink-0" />
+                  <div>
+                    <div>Live Tracker &amp; Vision [V]</div>
+                    <div className="text-[10px] font-normal text-slate-400">
+                      {trackerPlayers.length} online player(s)
+                    </div>
+                  </div>
+                </button>
+              )}
+
+              {hud.adminAuthorized && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTopBarPanelOpen(false);
+                    engineRef.current?.openAdmin();
+                  }}
+                  className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-violet-500/40 text-left text-xs font-bold text-violet-200 transition-colors cursor-pointer"
+                >
+                  <ShieldAlert className="w-4 h-4 text-violet-300 shrink-0" />
+                  <div>
+                    <div>
+                      {hud.isSuperAdmin ? 'Owner Panel' : hud.isCoOwner ? 'Co-Owner Panel' : 'Admin Panel'} [G]
+                    </div>
+                    <div className="text-[10px] font-normal text-slate-400">Staff controls &amp; grants</div>
+                  </div>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTopBarPanelOpen(false);
+                  engineRef.current?.toggleMute();
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-left text-xs font-bold text-white transition-colors cursor-pointer"
+              >
+                {hud.muted ? <VolumeX className="w-4 h-4 text-rose-400 shrink-0" /> : <Volume2 className="w-4 h-4 text-sky-400 shrink-0" />}
+                <div>
+                  <div>Audio Mute</div>
+                  <div className="text-[10px] font-normal text-slate-400">
+                    {hud.muted ? 'Muted' : 'Unmuted'}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTopBarPanelOpen(false);
+                  handleSignOut();
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-rose-500/30 text-left text-xs font-bold text-rose-200 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4 text-rose-400 shrink-0" />
+                <div>
+                  <div>Switch Account</div>
+                  <div className="text-[10px] font-normal text-slate-400">Sign out of {guestAccount.username}</div>
+                </div>
+              </button>
+            </div>
+
+            <div className="pt-3 border-t border-white/10 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setTopBarPanelOpen(false)}
+                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white cursor-pointer"
+              >
+                Close Menu
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1705,7 +1894,7 @@ export default function App() {
               {hud.adminAuthorized
                 ? ` · G ${hud.adminRole === 'helper' ? 'Tester' : hud.adminRole === 'emperor' ? 'Emperor' : 'Admin'}`
                 : ''}
-              {' '}· B Guide Ben · WASD Move · Space×2 Double Jump (3.5s) · C Slide · Q Skill · H Medkit · R Repair · Click Throw · F Storm · E Talk
+              {' '}· B Guide Ben · WASD Move · Space×2 Double Jump (3.5s) · C Slide · Q Dash (2s) · F Skill · X Storm · H Medkit · R Repair · Click Throw · E Talk
             </div>
           )}
         </div>
@@ -2139,7 +2328,7 @@ export default function App() {
                     <span className="text-amber-300">{nextKnifeDmg}</span>
                   </p>
                   <p className="text-xs text-slate-300 font-mono-num mb-2">
-                    Storm [F]: {currentStormDmg} →{' '}
+                    Storm [X]: {currentStormDmg} →{' '}
                     <span className="text-amber-300">{nextStormDmg}</span>
                   </p>
                   <p className="text-xs text-slate-400 leading-relaxed">
@@ -2530,6 +2719,23 @@ export default function App() {
                         >
                           +5 Random
                         </button>
+                      </div>
+                      <div className="pt-2 border-t border-white/10">
+                        <div className="text-xs font-bold text-amber-300 mb-1.5">
+                          Daily Login Streak &amp; Cycle Bonus ({hud.dailyLogin.streak} Days)
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[1, 7, 14, 30].map((s) => (
+                            <button
+                              key={s}
+                              type="button"
+                              onClick={() => engineRef.current?.adminSetDailyStreak(s)}
+                              className="px-2 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-amber-400/30 text-amber-200 text-xs font-bold font-mono-num cursor-pointer"
+                            >
+                              Set {s} Day{s === 1 ? '' : 's'}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </>
                   )}
@@ -3136,7 +3342,7 @@ export default function App() {
                         />
                         <button
                           type="button"
-                          onClick={handleGrantAdmin}
+                          onClick={() => handleGrantAdmin()}
                           className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 text-xs font-bold cursor-pointer transition-colors shrink-0"
                         >
                           <UserPlus className="w-4 h-4" />
@@ -3164,6 +3370,120 @@ export default function App() {
                         })}
                       </div>
                     </div>
+
+                    {/* Registered Accounts Quick-Action List (zero-typo one-click grant / ban) */}
+                    {registeredAccounts.length > 0 && (
+                      <div className="flex flex-col gap-2 p-3 rounded-lg bg-slate-950/75 border border-sky-400/25">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-sky-200">
+                            Registered Players ({registeredAccounts.length}) — One-Click Grant / Ban
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void refreshAdminStaffData()}
+                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                          >
+                            Refresh
+                          </button>
+                        </div>
+                        <div className="max-h-48 overflow-y-auto flex flex-col gap-1.5 pr-1">
+                          {registeredAccounts.map((acc) => {
+                            const protectedRow = acc.isOwner || (!hud.isSuperAdmin && acc.role === 'co_owner');
+                            const isSelf = acc.usernameKey === guestAccount?.usernameKey;
+                            return (
+                              <div
+                                key={acc.usernameKey}
+                                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-900/90 border border-white/10 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`font-semibold truncate ${
+                                      acc.isBanned ? 'text-red-300 line-through' : 'text-white'
+                                    }`}
+                                  >
+                                    {acc.username}
+                                  </span>
+                                  {acc.online && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                                      ONLINE
+                                    </span>
+                                  )}
+                                  {acc.isOwner && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                                      OWNER
+                                    </span>
+                                  )}
+                                  {!acc.isOwner && acc.role !== 'none' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 text-[10px] font-bold uppercase">
+                                      {acc.role === 'helper' ? 'TESTER 25%' : acc.role === 'co_owner' ? 'CO-OWNER 99%' : 'ADMIN 75%'}
+                                    </span>
+                                  )}
+                                  {acc.isBanned && (
+                                    <span className="px-1.5 py-0.5 rounded bg-red-600/30 text-red-200 text-[10px] font-bold">
+                                      BANNED
+                                    </span>
+                                  )}
+                                </div>
+                                {!protectedRow && !isSelf && (
+                                  <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                    {!acc.isBanned && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleGrantAdmin(acc.username, 'helper', [...ADMIN_ROLE_PRESETS.helper.permissions])
+                                          }
+                                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-sky-700 text-sky-200 text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Tester
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleGrantAdmin(acc.username, 'admin', [...ADMIN_ROLE_PRESETS.admin.permissions])
+                                          }
+                                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-violet-700 text-violet-200 text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Admin
+                                        </button>
+                                        {hud.isSuperAdmin && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleGrantAdmin(acc.username, 'co_owner', [...ADMIN_ROLE_PRESETS.co_owner.permissions])
+                                            }
+                                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-amber-600 text-amber-200 text-[10px] font-bold cursor-pointer"
+                                          >
+                                            Co-Owner
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                    {acc.isBanned ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUnban(acc.usernameKey, acc.username)}
+                                        className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Unban
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleBanTarget(acc.username, 'Banned by staff')}
+                                        className="px-2 py-0.5 rounded bg-red-800 hover:bg-red-600 text-red-100 text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Ban
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     <div className="flex flex-col gap-2">
                       {adminGrants.length === 0 ? (
@@ -3331,14 +3651,43 @@ export default function App() {
                   </button>
                 )}
                 {hasCmd('unlockAll') && (
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.adminUnlockAll()}
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-bold text-slate-950 cursor-pointer transition-colors"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Unlock Everything</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.adminTestClaimDailyLogin()}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white cursor-pointer transition-colors"
+                      title="Test Daily Login Bonus Claim"
+                    >
+                      <Gift className="w-3.5 h-3.5" />
+                      <span>Test Daily Claim</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.adminUnlockAllTitles()}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-bold text-white cursor-pointer transition-colors"
+                      title="Unlock all 100 titles"
+                    >
+                      <Trophy className="w-3.5 h-3.5" />
+                      <span>Unlock 100 Titles</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.adminUnlockAllBadges()}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white cursor-pointer transition-colors"
+                      title="Unlock all badges & platinum emperor"
+                    >
+                      <Crown className="w-3.5 h-3.5" />
+                      <span>Unlock All Badges</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.adminUnlockAll()}
+                      className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-bold text-slate-950 cursor-pointer transition-colors"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Unlock Everything</span>
+                    </button>
+                  </>
                 )}
               </div>
               <button
@@ -3406,8 +3755,22 @@ export default function App() {
             isLocalPreview={isLocalTrackerPreview}
             canModerate={Boolean(hud.isSuperAdmin || hud.isCoOwner)}
             statusMessage={adminManageMsg}
+            selfKey={guestAccount.usernameKey}
           />
         )}
+
+      {/* Daily Login Bonus Modal */}
+      {dailyOpen && guestAccount && !isBanned && hud && (
+        <DailyLoginModal
+          dailyLogin={hud.dailyLogin}
+          onClaim={handleClaimDailyLogin}
+          onBuyNext={handleBuyNextDailyLogin}
+          onClose={() => setDailyOpen(false)}
+          busy={dailyBusy}
+          errorMessage={dailyError}
+          lastClaim={dailyLastClaim}
+        />
+      )}
 
       {/* Banned User Lockout Screen */}
       {isBanned && guestAccount && (

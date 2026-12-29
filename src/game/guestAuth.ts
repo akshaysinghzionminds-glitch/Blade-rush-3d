@@ -65,12 +65,22 @@ let backendUnavailable = false;
 export class ApiRequestError extends Error {
   public readonly status?: number;
   public readonly hasJsonError: boolean;
+  public readonly banned: boolean;
+  public readonly banReason: string;
 
-  constructor(message: string, status?: number, hasJsonError = false) {
+  constructor(
+    message: string,
+    status?: number,
+    hasJsonError = false,
+    banned = false,
+    banReason = ''
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.hasJsonError = hasJsonError;
+    this.banned = banned;
+    this.banReason = banReason;
   }
 }
 
@@ -88,6 +98,30 @@ export function isBackendUnavailableMode(): boolean {
 
 export function markBackendUnavailable(): void {
   backendUnavailable = true;
+}
+
+export function resetBackendUnavailable(): void {
+  backendUnavailable = false;
+}
+
+export async function probeBackendHealth(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store', credentials: 'include' });
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === 'object' && (data as { ok?: unknown }).ok === true) {
+        backendUnavailable = false;
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function getActiveOfflineUsername(): string | null {
@@ -321,22 +355,28 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
         'error' in body &&
         typeof (body as { error?: unknown }).error === 'string'
     );
+    const banned = Boolean(
+      body &&
+        typeof body === 'object' &&
+        (body as { banned?: unknown }).banned === true
+    );
+    const banReason =
+      body &&
+      typeof body === 'object' &&
+      typeof (body as { banReason?: unknown }).banReason === 'string'
+        ? (body as { banReason: string }).banReason
+        : '';
     const msg = hasJsonError
       ? (body as { error: string }).error
       : `Request failed (${res.status})`;
-    if (
-      res.status === 405 ||
-      res.status === 501 ||
-      (res.status === 404 && !hasJsonError)
-    ) {
+    if (res.status === 405 || res.status === 501) {
       backendUnavailable = true;
     }
-    throw new ApiRequestError(msg, res.status, hasJsonError);
+    throw new ApiRequestError(msg, res.status, hasJsonError, banned, banReason);
   }
   if (!contentType.includes('application/json') || body === null) {
-    // Static SPA host returned HTML (e.g. index.html fallback) instead of API JSON
-    backendUnavailable = true;
-    throw new ApiRequestError('Backend API unavailable (404)', 404, false);
+    // Non-JSON response (static SPA fallback or transient proxy error page)
+    throw new ApiRequestError('Backend API unavailable (non-JSON response)', 404, false);
   }
   backendUnavailable = false;
   return body as T;

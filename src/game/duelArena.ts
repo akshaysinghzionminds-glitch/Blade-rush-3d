@@ -30,7 +30,10 @@ export class DuelArenaRoom {
     const floorMat = new THREE.MeshStandardMaterial({
       color: textures ? '#ffffff' : '#1e293b',
       map: textures?.arenaDeck ?? null,
-      roughness: 0.42,
+      bumpMap: textures?.arenaDeckBump ?? null,
+      bumpScale: 0.05,
+      roughnessMap: textures?.arenaDeckRough ?? null,
+      roughness: 0.65,
       metalness: 0.35,
     });
     const innerTileMat = new THREE.MeshStandardMaterial({

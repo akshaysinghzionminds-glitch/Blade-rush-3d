@@ -387,7 +387,7 @@ export class CityEnvironment {
     this.buildSkyDome();
     this.buildGroundAndRoads(textures);
     this.buildCitySkyline(textures);
-    this.buildPlazaDecor();
+    this.buildPlazaDecor(textures);
     this.buildVehicles();
     this.spawnCityCitizens(textures.contactShadow);
   }
@@ -474,7 +474,13 @@ export class CityEnvironment {
     // Expanded asphalt avenue ring covering ±105m
     const road = new THREE.Mesh(
       new THREE.PlaneGeometry(210, 210),
-      new THREE.MeshStandardMaterial({ map: tex.asphalt, roughness: 0.9, metalness: 0.04 })
+      new THREE.MeshStandardMaterial({
+        map: tex.asphalt,
+        bumpMap: tex.asphaltBump,
+        bumpScale: 0.04,
+        roughness: 0.9,
+        metalness: 0.04,
+      })
     );
     road.rotation.x = -Math.PI / 2;
     road.position.y = -0.02;
@@ -484,7 +490,14 @@ export class CityEnvironment {
     // Expanded Central Civic Plaza ([-36, 36] = 72x72m)
     const plaza = new THREE.Mesh(
       new THREE.BoxGeometry(72, 0.22, 72),
-      new THREE.MeshStandardMaterial({ map: tex.courtyardStone, roughness: 0.88, metalness: 0.03 })
+      new THREE.MeshStandardMaterial({
+        map: tex.courtyardStone,
+        bumpMap: tex.courtyardStoneBump,
+        bumpScale: 0.06,
+        roughnessMap: tex.courtyardStoneRough,
+        roughness: 0.92,
+        metalness: 0.03,
+      })
     );
     plaza.position.set(0, -0.11, 0);
     plaza.receiveShadow = true;
@@ -506,7 +519,12 @@ export class CityEnvironment {
     }
 
     // Outer sidewalk aprons surrounding the expanded ring avenue (±56 to ±68)
-    const swMat = new THREE.MeshStandardMaterial({ map: tex.sidewalk, roughness: 0.88 });
+    const swMat = new THREE.MeshStandardMaterial({
+      map: tex.sidewalk,
+      bumpMap: tex.sidewalkBump,
+      bumpScale: 0.04,
+      roughness: 0.88,
+    });
     const aprons: [number, number, number, number][] = [
       [168, 14, 0, -61],
       [168, 14, 0, 61],
@@ -555,7 +573,7 @@ export class CityEnvironment {
     }
   }
 
-  private buildPlazaDecor(): void {
+  private buildPlazaDecor(tex: TexturePack): void {
     // Centerpiece Fountain positioned north-center at (0, 0, -18) clear of BR center pad & barricades
     const fountainPos = new THREE.Vector3(0, 0, -18);
     const fountain = createFountain(fountainPos);
@@ -591,7 +609,14 @@ export class CityEnvironment {
     }
 
     // Realistic stone planters with layered hedges framing the wider plaza
-    const planterStone = new THREE.MeshStandardMaterial({ color: '#a8a29e', roughness: 0.86, metalness: 0.04 });
+    const planterStone = new THREE.MeshStandardMaterial({
+      color: '#d6d0c8',
+      map: tex.wallStone,
+      bumpMap: tex.wallStoneBump,
+      bumpScale: 0.055,
+      roughness: 0.88,
+      metalness: 0.04,
+    });
     const soilMat = new THREE.MeshStandardMaterial({ color: '#3b2f24', roughness: 0.96 });
     const bushDark = new THREE.MeshStandardMaterial({ color: '#2e5930', roughness: 0.9 });
     const bushLight = new THREE.MeshStandardMaterial({ color: '#457a41', roughness: 0.86 });

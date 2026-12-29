@@ -96,6 +96,7 @@ export function MobileControls({ hud, engine }: MobileControlsProps) {
   const skillReady = Boolean(hud.equippedAbility) && hud.abilityCooldown <= 0 && hud.abilityUsesLeft > 0;
   const stormReady = hud.stormCharges > 0;
   const slideReady = hud.slideCooldown <= 0;
+  const dashReady = hud.dashCooldown <= 0;
 
   return (
     <div
@@ -153,7 +154,7 @@ export function MobileControls({ hud, engine }: MobileControlsProps) {
         )}
 
         <div className="flex items-end gap-2.5">
-          {/* Secondary Column: Storm + Skill */}
+          {/* Secondary Column: Storm + Skill + Dash */}
           <div className="flex flex-col gap-2">
             <button
               type="button"
@@ -200,9 +201,29 @@ export function MobileControls({ hud, engine }: MobileControlsProps) {
             </button>
           </div>
 
-          {/* Primary Column: Jump + Slide + Big Throw */}
+          {/* Primary Column: Dash + Jump + Slide + Big Throw */}
           <div className="flex flex-col items-end gap-2">
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="mobile-dash-btn"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  engine?.triggerDash();
+                }}
+                className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border-2 flex flex-col items-center justify-center active:scale-95 shadow-lg transition-colors ${
+                  dashReady
+                    ? 'bg-cyan-500/90 border-cyan-100 text-slate-950'
+                    : 'bg-slate-950/55 border-white/20 text-slate-400'
+                }`}
+                aria-label="Dash"
+              >
+                <Wind className="w-4 h-4" />
+                <span className="text-[9px] font-bold font-mono-num leading-none mt-0.5">
+                  {dashReady ? 'DASH' : `${hud.dashCooldown.toFixed(1)}s`}
+                </span>
+              </button>
+
               <button
                 type="button"
                 data-testid="mobile-slide-btn"

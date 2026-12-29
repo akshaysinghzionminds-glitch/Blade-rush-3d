@@ -2,6 +2,12 @@ import * as THREE from 'three';
 import { CityAABB } from './city';
 import { getGunDamage, getGunFireInterval, getGunMaxHp, getGunRange, getGunRepairCost } from './gameData';
 import { createSignSprite } from './textures';
+import {
+  TURRET_BULLET_DEFS,
+  TURRET_NAMES,
+  getTurretSkinById,
+  type TurretBulletType,
+} from './turretData';
 
 export interface TargetableBot {
   id: number;
@@ -322,11 +328,17 @@ export interface TurretTargetInfo {
 }
 
 interface TurretActor {
+  index: number;
+  name: string;
+  skinId: number;
+  bulletType: TurretBulletType;
   root: THREE.Group;
   head: THREE.Group;
   muzzle: THREE.Mesh;
   ringMat: THREE.MeshStandardMaterial;
   bodyMat: THREE.MeshStandardMaterial;
+  barrelMat: THREE.MeshStandardMaterial;
+  flashMat: THREE.MeshBasicMaterial;
   tracerLine: THREE.Line;
   tracerMat: THREE.LineBasicMaterial;
   tracerTimer: number;
@@ -361,7 +373,7 @@ export class GunEmplacements {
   private readonly turrets: TurretActor[] = [];
   private shownLevel = 1;
 
-  constructor(initialLevel: number) {
+  constructor(initialLevel: number, initialSkins?: number[], initialBullets?: TurretBulletType[]) {
     this.shownLevel = Math.max(1, initialLevel);
     const positions: THREE.Vector3[] = [
       new THREE.Vector3(-16, 0, -4),
@@ -373,8 +385,6 @@ export class GunEmplacements {
     ];
 
     const baseMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.48, metalness: 0.72 });
-    const barrelMat = new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.28, metalness: 0.9 });
-    const flashMat = new THREE.MeshBasicMaterial({ color: '#fef08a', transparent: true, opacity: 0.9 });
     const hpBgMat = new THREE.MeshBasicMaterial({ color: '#0f172a', side: THREE.DoubleSide });
     const smokeBaseMat = new THREE.MeshBasicMaterial({
       color: '#475569',
@@ -384,10 +394,30 @@ export class GunEmplacements {
     });
     const maxHp = getGunMaxHp(this.shownLevel);
 
-    for (const p of positions) {
+    for (let i = 0; i < positions.length; i++) {
+      const p = positions[i];
+      const skinId = initialSkins?.[i] ?? 0;
+      const bulletType = initialBullets?.[i] ?? 'normal';
+      const skin = getTurretSkinById(skinId);
+      const bDef = TURRET_BULLET_DEFS[bulletType] || TURRET_BULLET_DEFS.normal;
+
       const root = new THREE.Group();
       root.position.copy(p);
-      const bodyMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.36, metalness: 0.82 });
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: skin.bodyColor,
+        roughness: skin.roughness,
+        metalness: skin.metalness,
+      });
+      const barrelMat = new THREE.MeshStandardMaterial({
+        color: skin.barrelColor,
+        roughness: 0.28,
+        metalness: 0.9,
+      });
+      const flashMat = new THREE.MeshBasicMaterial({
+        color: bDef.muzzleColor,
+        transparent: true,
+        opacity: 0.9,
+      });
 
       // Solid armored turret pedestal
       const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.76, 0.92, 0.45, 8), baseMat);
@@ -402,8 +432,8 @@ export class GunEmplacements {
       root.add(post);
 
       const ringMat = new THREE.MeshStandardMaterial({
-        color: tierColor(this.shownLevel),
-        emissive: tierColor(this.shownLevel),
+        color: skin.ringColor,
+        emissive: skin.ringColor,
         emissiveIntensity: 0.85,
         roughness: 0.28,
         metalness: 0.6,
@@ -441,9 +471,10 @@ export class GunEmplacements {
 
       root.add(head);
 
-      const sign = createSignSprite(`GUN LV.${this.shownLevel}`, tierColor(this.shownLevel));
+      const turretName = `TURRET ${i + 1}`;
+      const sign = createSignSprite(`${turretName} · LV.${this.shownLevel}`, bDef.tracerColor);
       sign.position.set(0, 2.75, 0);
-      sign.scale.set(2.3, 0.58, 1);
+      sign.scale.set(2.4, 0.58, 1);
       root.add(sign);
 
       // World-space turret health bar beneath the label
@@ -467,7 +498,7 @@ export class GunEmplacements {
         new THREE.Vector3(),
       ]);
       const tracerMat = new THREE.LineBasicMaterial({
-        color: '#fde047',
+        color: bDef.tracerColor,
         transparent: true,
         opacity: 0,
       });
@@ -487,11 +518,17 @@ export class GunEmplacements {
       });
 
       this.turrets.push({
+        index: i,
+        name: turretName,
+        skinId,
+        bulletType,
         root,
         head,
         muzzle,
         ringMat,
         bodyMat,
+        barrelMat,
+        flashMat,
         tracerLine,
         tracerMat,
         tracerTimer: 0,
@@ -516,6 +553,7 @@ export class GunEmplacements {
     const pct = t.maxHp > 0 ? Math.max(0, Math.min(1, t.hp / t.maxHp)) : 0;
     t.hpBarFill.scale.x = Math.max(0.001, pct);
     t.hpBarFill.position.x = -0.71 * (1 - pct);
+    const skin = getTurretSkinById(t.skinId);
     if (t.destroyed || pct <= 0) {
       t.hpBarMat.color.set('#64748b');
       t.ringMat.color.set('#475569');
@@ -525,10 +563,13 @@ export class GunEmplacements {
       t.smokePuff.visible = true;
     } else {
       t.hpBarMat.color.set(pct > 0.5 ? '#22c55e' : pct > 0.25 ? '#f59e0b' : '#ef4444');
-      const col = tierColor(this.shownLevel);
-      t.ringMat.color.set(col);
-      t.ringMat.emissive.set(col);
+      t.ringMat.color.set(skin.ringColor);
+      t.ringMat.emissive.set(skin.ringColor);
       t.ringMat.emissiveIntensity = 0.85;
+      t.bodyMat.color.set(skin.bodyColor);
+      t.bodyMat.roughness = skin.roughness;
+      t.bodyMat.metalness = skin.metalness;
+      t.barrelMat.color.set(skin.barrelColor);
       t.head.rotation.x = 0;
       t.smokePuff.visible = pct < 0.45;
     }
@@ -537,13 +578,44 @@ export class GunEmplacements {
   private updateTurretSign(t: TurretActor): void {
     t.root.remove(t.sign);
     t.sign.material.dispose();
-    const label = t.destroyed ? 'BROKEN [E]' : `GUN LV.${this.shownLevel}`;
-    const col = t.destroyed ? '#f87171' : tierColor(this.shownLevel);
+    const bDef = TURRET_BULLET_DEFS[t.bulletType || 'normal'] || TURRET_BULLET_DEFS.normal;
+    const label = t.destroyed
+      ? `TURRET ${t.index + 1} · BROKEN [E]`
+      : `TURRET ${t.index + 1} · LV.${this.shownLevel} (${bDef.label})`;
+    const col = t.destroyed ? '#f87171' : bDef.tracerColor || tierColor(this.shownLevel);
     const newSign = createSignSprite(label, col);
     newSign.position.set(0, 2.75, 0);
-    newSign.scale.set(2.3, 0.58, 1);
+    newSign.scale.set(2.4, 0.58, 1);
     t.root.add(newSign);
     t.sign = newSign;
+  }
+
+  public setTurretSkin(index: number, skinId: number): void {
+    const t = this.turrets[index];
+    if (!t) return;
+    t.skinId = skinId;
+    this.syncTurretVisual(t);
+  }
+
+  public setTurretBulletType(index: number, bulletType: TurretBulletType): void {
+    const t = this.turrets[index];
+    if (!t) return;
+    t.bulletType = bulletType;
+    const bDef = TURRET_BULLET_DEFS[bulletType] || TURRET_BULLET_DEFS.normal;
+    t.tracerMat.color.set(bDef.tracerColor);
+    t.flashMat.color.set(bDef.muzzleColor);
+    this.updateTurretSign(t);
+  }
+
+  public applyCustomizations(skins?: number[], bulletTypes?: TurretBulletType[]): void {
+    for (let i = 0; i < this.turrets.length; i++) {
+      if (skins && skins[i] !== undefined) {
+        this.setTurretSkin(i, skins[i]);
+      }
+      if (bulletTypes && bulletTypes[i] !== undefined) {
+        this.setTurretBulletType(i, bulletTypes[i]);
+      }
+    }
   }
 
   public setVisible(visible: boolean): void {
@@ -586,13 +658,14 @@ export class GunEmplacements {
   public getStatusPrompt(index: number): string {
     const t = this.turrets[index];
     if (!t) return 'Press E / B to upgrade Defense Guns';
+    const bDef = TURRET_BULLET_DEFS[t.bulletType || 'normal'] || TURRET_BULLET_DEFS.normal;
     if (t.destroyed) {
-      return `Press [R] or E to repair BROKEN Gun (${this.getRepairCostFor(index)} coins)`;
+      return `Press [R] or E to repair BROKEN Turret ${t.index + 1} (${this.getRepairCostFor(index)} coins)`;
     }
     if (t.hp < t.maxHp) {
-      return `Press [R] or E to repair Gun ${Math.ceil(t.hp)}/${t.maxHp} (${this.getRepairCostFor(index)} coins)`;
+      return `Press [R] or E to repair Turret ${t.index + 1} ${Math.ceil(t.hp)}/${t.maxHp} (${this.getRepairCostFor(index)} coins)`;
     }
-    return `Press E / B to upgrade all Guns to Lv.${this.shownLevel + 1}`;
+    return `Press E / B to upgrade Turrets to Lv.${this.shownLevel + 1} (${bDef.label})`;
   }
 
   public damageTurret(index: number, amount: number): boolean {
@@ -729,6 +802,10 @@ export class GunEmplacements {
         t.muzzleTimer = 0.07;
         t.muzzle.visible = true;
         t.tracerTimer = 0.12;
+
+        const bDef = TURRET_BULLET_DEFS[t.bulletType || 'normal'] || TURRET_BULLET_DEFS.normal;
+        t.tracerMat.color.set(bDef.tracerColor);
+        t.flashMat.color.set(bDef.muzzleColor);
         t.tracerMat.opacity = 0.95;
 
         const attr = t.tracerLine.geometry.getAttribute('position') as THREE.BufferAttribute;
@@ -736,7 +813,8 @@ export class GunEmplacements {
         attr.setXYZ(1, target.group.position.x, 1.1, target.group.position.z);
         attr.needsUpdate = true;
 
-        onHitBot(target, damage);
+        const effectiveDmg = Math.round(damage * bDef.damageMultiplier);
+        onHitBot(target, effectiveDmg);
       }
     }
   }

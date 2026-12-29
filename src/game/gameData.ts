@@ -9,6 +9,23 @@ import {
   normalizeQuestSave,
   normalizeUnlockedTitles,
 } from './progression';
+import {
+  DAILY_LOGIN_REWARDS,
+  type DailyLoginClaimResult,
+  type DailyLoginState,
+  defaultDailyLoginState,
+  evaluateDailyLogin,
+  getStreakBonusMult,
+  getUtcDayKey,
+  normalizeDailyLoginState,
+} from './dailyLogin';
+import {
+  defaultTurretBullets,
+  defaultTurretSkins,
+  normalizeTurretBullets,
+  normalizeTurretSkins,
+  type TurretBulletType,
+} from './turretData';
 
 export type DifficultyId = 'Normal' | 'Hard' | 'Impossible';
 export type GameModeId = 'wave' | 'pvp' | 'blitz' | 'boss';
@@ -285,6 +302,9 @@ export interface SaveData {
   unlockedTitles: string[];
   equippedTitle: string;
   ownedBadges: BadgeId[];
+  dailyLogin: DailyLoginState;
+  turretSkins: number[];
+  turretBulletTypes: TurretBulletType[];
 }
 
 export const SAVE_STORAGE_KEY = 'blade_arena_3d_save_v1';
@@ -304,8 +324,8 @@ export const RARITY_CHANCE = [64, 24.5, 9.5, 1.8, 0.2] as const;
 export const PITY_LIMITS = {
   epic: 5,
   legendary: 15,
-  mythicSoftStart: 30,
-  mythic: 50,
+  mythicSoftStart: 450,
+  mythic: 750,
 } as const;
 
 export const CHEST_DEFS: readonly ChestDef[] = [
@@ -775,6 +795,7 @@ export const PLAYER_SLIDE_TIME = 0.7;
 export const PLAYER_SLIDE_COOLDOWN = 1.0;
 export const PLAYER_DASH_SPEED = 22.0;
 export const PLAYER_DASH_TIME = 0.18;
+export const PLAYER_DASH_COOLDOWN = 2.0;
 export const PLAYER_THROW_COOLDOWN = 0.35;
 export const PLAYER_EYE_HEIGHT = 1.6;
 export const PLAYER_RADIUS = 0.42;
@@ -835,7 +856,8 @@ export const GUIDE_BEN_DEVICES: Record<GuideDeviceId, GuideDeviceSection> = {
       { action: 'Aim & Throw Knife', input: 'Mouse Look + Left Click' },
       { action: 'Jump & Double Jump (3.5s CD)', input: 'Space (tap again mid-air)' },
       { action: 'Slide (goes under Stronghold gates)', input: 'C' },
-      { action: 'Active Skill / Knife Storm', input: 'Q / F' },
+      { action: 'Dash (Infinite · 2s CD)', input: 'Q' },
+      { action: 'Active Skill / Knife Storm', input: 'F / X' },
       { action: 'Medkit / Quick Repair (Wave Turrets & Armor)', input: 'H / R' },
       { action: 'Modes / Upgrades / Talk', input: 'P / U / E' },
       { action: 'Open Guide Ben (Anywhere)', input: 'B' },
@@ -856,7 +878,7 @@ export const GUIDE_BEN_DEVICES: Record<GuideDeviceId, GuideDeviceSection> = {
       { action: 'Throw Knife', input: 'Tap Trackpad / Left Click' },
       { action: 'Jump & Double Jump (3.5s CD)', input: 'Space (press again in mid-air)' },
       { action: 'Slide Under Gates', input: 'C' },
-      { action: 'Skill / Knife Storm / Medkit / Repair', input: 'Q / F / H / R' },
+      { action: 'Dash (2s CD) / Skill / Storm / Medkit / Repair', input: 'Q / F / X / H / R' },
       { action: 'Open Guide Ben / Talk', input: 'B (anywhere) or E near Ben' },
     ],
     tips: [
@@ -895,7 +917,7 @@ export const GUIDE_BEN_DEVICES: Record<GuideDeviceId, GuideDeviceSection> = {
       { action: 'Throw Knife (Auto-Repeat)', input: 'Hold or Tap THROW button' },
       { action: 'Jump & Double Jump (3.5s CD)', input: 'Tap JUMP twice' },
       { action: 'Slide', input: 'Tap SLIDE button' },
-      { action: 'Skill / Storm / Interact', input: 'SKILL / STORM / Action [E] buttons' },
+      { action: 'Dash (2s CD) / Skill / Storm / Interact', input: 'DASH / SKILL / STORM / Action [E] buttons' },
     ],
     tips: [
       'You can toggle mobile touch controls anytime using the gamepad icon in the top-right bar.',
@@ -1497,6 +1519,9 @@ export function defaultSave(): SaveData {
     unlockedTitles: [],
     equippedTitle: '',
     ownedBadges: [],
+    dailyLogin: defaultDailyLoginState(),
+    turretSkins: defaultTurretSkins(),
+    turretBulletTypes: defaultTurretBullets(),
   };
 }
 
@@ -1601,6 +1626,146 @@ export function normalizeSaveData(raw: unknown): SaveData {
       return eq && unlocked.includes(eq) ? eq : '';
     })(),
     ownedBadges: normalizeOwnedBadges(d.ownedBadges, Boolean(d.platinumEmperor)),
+    dailyLogin: normalizeDailyLoginState(d.dailyLogin),
+    turretSkins: normalizeTurretSkins(d.turretSkins),
+    turretBulletTypes: normalizeTurretBullets(d.turretBulletTypes),
+  };
+}
+
+export function applyDailyLoginClaim(
+  save: SaveData,
+  now: Date = new Date()
+): { nextSave: SaveData; claim: DailyLoginClaimResult } | null {
+  const base = normalizeSaveData(save);
+  const evalResult = evaluateDailyLogin(base.dailyLogin, now);
+  if (!evalResult.canClaim) return null;
+
+  const reward = evalResult.nextReward;
+  const baseCoins = Math.round(reward.coins * evalResult.streakBonusMult);
+  let dupSkinCoins = 0;
+  let skinGranted: DailyLoginClaimResult['skinGranted'] = null;
+  const inventory = base.inventory.slice();
+
+  if (reward.skin) {
+    const knifeType = Math.max(0, Math.min(KNIFE_TYPES.length - 1, reward.skin.knifeType));
+    const skinIndex = Math.max(0, Math.min(SKINS.length - 1, reward.skin.skinIndex));
+    const entry: InventoryEntry = { type: knifeType, skin: skinIndex };
+    const alreadyOwned = inventory.some((e) => sameKnife(e, entry));
+    if (alreadyOwned) {
+      dupSkinCoins = Math.round(reward.skin.duplicateBonusCoins * evalResult.streakBonusMult);
+    } else {
+      inventory.push(entry);
+    }
+    skinGranted = { knifeType, skinIndex, isNew: !alreadyOwned };
+  }
+
+  const totalCoinsGranted = baseCoins + dupSkinCoins;
+  const nextCoins = Math.min(MAX_COINS, base.coins + totalCoinsGranted);
+  const cratesGranted = [...reward.crates];
+  const nextCrates = [...base.crates, ...cratesGranted];
+  const newBestStreak = Math.max(base.dailyLogin.bestStreak, evalResult.nextStreak);
+
+  const nextSave: SaveData = {
+    ...base,
+    coins: nextCoins,
+    crates: nextCrates,
+    inventory,
+    stats: {
+      ...base.stats,
+      totalCoinsEarned: base.stats.totalCoinsEarned + totalCoinsGranted,
+    },
+    dailyLogin: {
+      streak: evalResult.nextStreak,
+      bestStreak: newBestStreak,
+      lastClaimDay: evalResult.todayKey,
+      totalClaims: base.dailyLogin.totalClaims + 1,
+    },
+  };
+
+  return {
+    nextSave,
+    claim: {
+      claimedDay: evalResult.rewardDay,
+      newStreak: evalResult.nextStreak,
+      bestStreak: newBestStreak,
+      lastClaimDay: evalResult.todayKey,
+      coinsGranted: totalCoinsGranted,
+      streakBonusMult: evalResult.streakBonusMult,
+      dupSkinCoins,
+      cratesGranted,
+      skinGranted,
+    },
+  };
+}
+
+export function buyNextDayReward(
+  save: SaveData,
+  now: Date = new Date()
+): { nextSave: SaveData; claim: DailyLoginClaimResult } | null {
+  const base = normalizeSaveData(save);
+  const nextStreak = base.dailyLogin.streak + 1;
+  const rewardDay = ((nextStreak - 1) % 7) + 1;
+  const reward = DAILY_LOGIN_REWARDS[rewardDay - 1];
+  const streakBonusMult = getStreakBonusMult(nextStreak);
+  const cost = rewardDay === 7 ? 1_000_000_000 : 100_000_000;
+
+  if (base.coins < cost) return null;
+
+  const baseCoins = Math.round(reward.coins * streakBonusMult);
+  let dupSkinCoins = 0;
+  let skinGranted: DailyLoginClaimResult['skinGranted'] = null;
+  const inventory = base.inventory.slice();
+
+  if (reward.skin) {
+    const knifeType = Math.max(0, Math.min(KNIFE_TYPES.length - 1, reward.skin.knifeType));
+    const skinIndex = Math.max(0, Math.min(SKINS.length - 1, reward.skin.skinIndex));
+    const entry: InventoryEntry = { type: knifeType, skin: skinIndex };
+    const alreadyOwned = inventory.some((e) => sameKnife(e, entry));
+    if (alreadyOwned) {
+      dupSkinCoins = Math.round(reward.skin.duplicateBonusCoins * streakBonusMult);
+    } else {
+      inventory.push(entry);
+    }
+    skinGranted = { knifeType, skinIndex, isNew: !alreadyOwned };
+  }
+
+  const totalCoinsGranted = baseCoins + dupSkinCoins;
+  const nextCoins = Math.max(0, base.coins - cost + totalCoinsGranted);
+  const cratesGranted = [...reward.crates];
+  const nextCrates = [...base.crates, ...cratesGranted];
+  const newBestStreak = Math.max(base.dailyLogin.bestStreak, nextStreak);
+  const todayKey = getUtcDayKey(now);
+
+  const nextSave: SaveData = {
+    ...base,
+    coins: nextCoins,
+    crates: nextCrates,
+    inventory,
+    stats: {
+      ...base.stats,
+      totalCoinsEarned: base.stats.totalCoinsEarned + totalCoinsGranted,
+    },
+    dailyLogin: {
+      streak: nextStreak,
+      bestStreak: newBestStreak,
+      lastClaimDay: todayKey,
+      totalClaims: base.dailyLogin.totalClaims + 1,
+    },
+  };
+
+  return {
+    nextSave,
+    claim: {
+      claimedDay: rewardDay,
+      newStreak: nextStreak,
+      bestStreak: newBestStreak,
+      lastClaimDay: todayKey,
+      coinsGranted: totalCoinsGranted,
+      streakBonusMult,
+      dupSkinCoins,
+      cratesGranted,
+      skinGranted,
+    },
   };
 }
 

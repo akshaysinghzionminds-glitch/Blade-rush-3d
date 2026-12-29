@@ -9,6 +9,8 @@ import {
   MAX_COINS,
   PLATINUM_EMPEROR_COST,
   PVP_MATCH_DURATION_SEC,
+  applyDailyLoginClaim,
+  buyNextDayReward,
   defaultSave,
   getArmorUpgradeCost,
   getBulkUpgradeCost,
@@ -632,6 +634,8 @@ function requireUnbanned(req: AuthenticatedRequest, res: Response, next: NextFun
       error: req.authAccess.banReason
         ? `Account banned: ${req.authAccess.banReason}`
         : 'This guest account is banned.',
+      banned: true,
+      banReason: req.authAccess.banReason || '',
     });
     return;
   }
@@ -686,6 +690,10 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '512kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, ts: Date.now() });
+  });
 
   // --- Guest Account Auth Routes ---
   app.post('/api/auth/register', (req, res) => {
@@ -971,6 +979,10 @@ async function startServer() {
       }
     }
 
+    if (!access.isSuperAdmin) {
+      normalized.dailyLogin = normalizeSaveData(account.saveData).dailyLogin;
+    }
+
     account.saveData = normalized;
     account.updatedAt = Date.now();
     schedulePersist();
@@ -983,6 +995,48 @@ async function startServer() {
       notifyUserAccessChanged(account.usernameKey);
     }
     res.json({ ok: true, save: normalized, access: nextAccess });
+  });
+
+  app.post('/api/daily-login/claim', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const account = req.authAccount!;
+    const prevSave = normalizeSaveData(account.saveData);
+    const result = applyDailyLoginClaim(prevSave, new Date());
+    if (!result) {
+      res.status(409).json({
+        error: "Already claimed today's daily login bonus. Come back tomorrow (UTC)!",
+        alreadyClaimed: true,
+        dailyLogin: prevSave.dailyLogin,
+      });
+      return;
+    }
+    account.saveData = result.nextSave;
+    account.updatedAt = Date.now();
+    schedulePersist();
+    res.json({
+      ok: true,
+      save: result.nextSave,
+      claim: result.claim,
+    });
+  });
+
+  app.post('/api/daily-login/buy-next', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const account = req.authAccount!;
+    const prevSave = normalizeSaveData(account.saveData);
+    const result = buyNextDayReward(prevSave, new Date());
+    if (!result) {
+      res.status(400).json({
+        error: "Insufficient coins! Need 100M coins for normal days or 1B coins for Day 7 Mythic reward.",
+      });
+      return;
+    }
+    account.saveData = result.nextSave;
+    account.updatedAt = Date.now();
+    schedulePersist();
+    res.json({
+      ok: true,
+      save: result.nextSave,
+      claim: result.claim,
+    });
   });
 
   function ingestPlayerTelemetry(
@@ -1283,6 +1337,30 @@ async function startServer() {
   // --- Admin Roles & Bans Routes ---
   app.get('/api/admin/access', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json(req.authAccess!);
+  });
+
+  app.get('/api/admin/accounts', requireAuth, requireUnbanned, requireStaffManager, (_req, res) => {
+    const accounts = Object.values(store.accounts).map((acc) => {
+      const access = computeAccess(acc.usernameKey);
+      const online = livePlayers.has(acc.usernameKey) || Boolean(trackSockets.get(acc.usernameKey)?.size);
+      return {
+        username: acc.username,
+        usernameKey: acc.usernameKey,
+        isOwner: acc.usernameKey === OWNER_KEY,
+        role: access.role,
+        isBanned: access.isBanned,
+        banReason: access.banReason,
+        online,
+        createdAt: acc.createdAt,
+        updatedAt: acc.updatedAt,
+      };
+    });
+    accounts.sort((a, b) => {
+      if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+    res.json({ accounts });
   });
 
   app.get('/api/admin/grants', requireAuth, requireUnbanned, requireStaffManager, (_req, res) => {
@@ -2270,6 +2348,7 @@ async function startServer() {
         lastTrackFrameAt.set(uid, now);
         const access = computeAccess(uid);
         const streaming = Boolean(playerWatchActive.get(uid));
+        const prevEntry = livePlayers.get(uid);
         const result = ingestPlayerTelemetry(account, access, p, streaming);
         if (result.banned) {
           disconnectBannedUser(uid);
@@ -2277,14 +2356,22 @@ async function startServer() {
         }
         sendWsJson(ws, 'track:ack', { strikes: result.strikes, banned: false });
 
-        // Push live frame immediately to any Owner/Co-Owner/Admin watching this player
+        // Push live updates immediately to authorized watchers:
+        // - Watched target gets full ~5 FPS frames
+        // - All other connected accounts push mode/status/position/thumbnail changes right away
         if (trackerWatchers.size > 0) {
+          const stateChanged =
+            !prevEntry ||
+            prevEntry.mode !== result.entry.mode ||
+            prevEntry.status !== result.entry.status ||
+            prevEntry.wave !== result.entry.wave ||
+            (!prevEntry.frameDataUrl && Boolean(result.entry.frameDataUrl));
           const encoded = JSON.stringify({ type: 'track:player_update', payload: result.entry });
           for (const [watcherWs, wState] of trackerWatchers.entries()) {
             if (watcherWs.readyState !== WebSocket.OPEN) continue;
             const wAccess = computeAccess(wState.uid);
             if (!canViewPlayerVision(wAccess)) continue;
-            if (wState.targetKey === uid) {
+            if (wState.targetKey === uid || stateChanged) {
               try {
                 watcherWs.send(encoded);
               } catch {
