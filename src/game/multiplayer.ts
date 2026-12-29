@@ -1,5 +1,10 @@
 import { OWNER_USERNAME_KEY, type DifficultyId } from './gameData';
-import { apiFetch, getInMemoryAuthToken, type GuestAccount } from './guestAuth';
+import {
+  apiFetch,
+  getInMemoryAuthToken,
+  isBackendUnavailableMode,
+  type GuestAccount,
+} from './guestAuth';
 
 export type RoomVisibility = 'private' | 'worldwide';
 export type RoomStatus = 'lobby' | 'active' | 'closed';
@@ -162,13 +167,17 @@ export function subscribeMyAccess(
   if (initialAccess) {
     onChange(initialAccess);
   }
+  if (isBackendUnavailableMode()) {
+    return () => {};
+  }
   let stopped = false;
   const poll = async () => {
+    if (stopped || isBackendUnavailableMode()) return;
     try {
       const next = await apiFetch<AccessState>('/api/admin/access');
       if (!stopped) onChange(next);
     } catch {
-      // Keep current state on transient network hiccup
+      // Keep current state on transient network hiccup or static fallback
     }
   };
   if (!initialAccess) {
@@ -318,6 +327,7 @@ export async function sendPlayerHeartbeat(payload: {
   frameDataUrl: string;
   tamperFlags: string[];
 }): Promise<{ ok: boolean; strikes: number; banned: boolean } | null> {
+  if (isBackendUnavailableMode()) return null;
   try {
     return await apiFetch<{ ok: boolean; strikes: number; banned: boolean }>('/api/telemetry/heartbeat', {
       method: 'POST',

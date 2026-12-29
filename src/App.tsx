@@ -41,10 +41,13 @@ import { GuideBenModal } from './components/GuideBenModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { detectMobileDevice } from './game/mobileInput';
 import {
+  buildOfflineAccess,
   fetchCurrentSession,
   flushOfflineSaveQueue,
+  isBackendUnavailableMode,
   logoutGuestAccount,
   syncAccountSave,
+  type GuestAccessState,
   type GuestAccount,
   type GuestAuthSession,
 } from './game/guestAuth';
@@ -155,6 +158,7 @@ export default function App() {
 
   // Guest Account & Multiplayer Room State
   const [guestAccount, setGuestAccount] = useState<GuestAccount | null>(null);
+  const [initialAccessState, setInitialAccessState] = useState<GuestAccessState | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [roomsOpen, setRoomsOpen] = useState(false);
   const [roomsBusy, setRoomsBusy] = useState(false);
@@ -211,6 +215,7 @@ export default function App() {
 
   const applyAuthenticatedSession = (session: GuestAuthSession) => {
     setGuestAccount(session.account);
+    setInitialAccessState(session.access);
     setAuthReady(true);
     setIsBanned(session.access.isBanned);
     setBanReason(session.access.banReason);
@@ -303,6 +308,7 @@ export default function App() {
       engineRef.current?.setAdminAccess(false, false, [], 'none', false);
       return;
     }
+    const fallbackAccess = initialAccessState ?? buildOfflineAccess(guestAccount.isOwner);
     const unsubAccess = subscribeMyAccess(guestAccount, async (access) => {
       setIsBanned(access.isBanned);
       setBanReason(access.banReason);
@@ -320,7 +326,7 @@ export default function App() {
         setRoomsOpen(false);
         engineRef.current?.syncRemotePlayers([], null);
       }
-      if (access.isSuperAdmin || access.isCoOwner) {
+      if ((access.isSuperAdmin || access.isCoOwner) && !isBackendUnavailableMode()) {
         try {
           const [grants, bans] = await Promise.all([listAdminGrants(), listBans()]);
           setAdminGrants(grants);
@@ -333,11 +339,11 @@ export default function App() {
         setAdminGrants([]);
         setBansList([]);
       }
-    });
+    }, fallbackAccess);
     return () => {
       unsubAccess();
     };
-  }, [guestAccount]);
+  }, [guestAccount, initialAccessState]);
 
   // Flush offline queued saves whenever the browser comes back online
   useEffect(() => {
@@ -472,7 +478,11 @@ export default function App() {
   useEffect(() => {
     const canViewVision = Boolean(hud?.isSuperAdmin || hud?.isCoOwner);
     const shouldPoll = Boolean(
-      guestAccount && !isBanned && canViewVision && (hud?.adminOpen || spectatedPlayerKey)
+      guestAccount &&
+        !isBanned &&
+        canViewVision &&
+        !isBackendUnavailableMode() &&
+        (hud?.adminOpen || spectatedPlayerKey)
     );
     if (!shouldPoll) return;
     let cancelled = false;
@@ -557,6 +567,7 @@ export default function App() {
     }
     await logoutGuestAccount();
     setGuestAccount(null);
+    setInitialAccessState(null);
     setRoomsOpen(false);
     setIsBanned(false);
     setBanReason('');

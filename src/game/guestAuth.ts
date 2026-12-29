@@ -1,4 +1,6 @@
 import {
+  OWNER_USERNAME,
+  OWNER_USERNAME_KEY,
   defaultSave,
   getAccountStorageKey,
   loadSave,
@@ -51,10 +53,22 @@ interface OfflineAccountRecord {
 const OFFLINE_ACCOUNTS_KEY = 'blade_arena_offline_accounts_v1';
 const OFFLINE_ACTIVE_KEY = 'blade_arena_offline_active_user_v1';
 const OFFLINE_DIRTY_PREFIX = 'blade_arena_offline_dirty_v1_';
-const OWNER_KEY = 'abhi_owner67';
+const OWNER_OFFLINE_SALT = 'abhi_owner67_v1';
+const OWNER_OFFLINE_HASH = '2016be54b52d9f174cd35fa095c3d9b72f4609a5be6d044c23af929e351f1edb';
 
 // Keep token strictly in memory alongside HttpOnly cookie
 let inMemoryToken: string | null = null;
+let backendUnavailable = false;
+
+export class ApiRequestError extends Error {
+  public readonly status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
 
 export function setInMemoryAuthToken(token: string | null): void {
   inMemoryToken = token && token.trim() ? token.trim() : null;
@@ -62,6 +76,10 @@ export function setInMemoryAuthToken(token: string | null): void {
 
 export function getInMemoryAuthToken(): string | null {
   return inMemoryToken;
+}
+
+export function isBackendUnavailableMode(): boolean {
+  return backendUnavailable || (typeof navigator !== 'undefined' && !navigator.onLine);
 }
 
 function normalizeUserKey(value: string): string {
@@ -107,7 +125,13 @@ function writeOfflineAccounts(records: Record<string, OfflineAccountRecord>): vo
   }
 }
 
-function rememberOfflineAccount(username: string, usernameKey: string, isOwner: boolean, salt = '', passwordHash = ''): void {
+function rememberOfflineAccount(
+  username: string,
+  usernameKey: string,
+  isOwner: boolean,
+  salt = '',
+  passwordHash = ''
+): void {
   const accounts = readOfflineAccounts();
   const prev = accounts[usernameKey];
   accounts[usernameKey] = {
@@ -115,7 +139,7 @@ function rememberOfflineAccount(username: string, usernameKey: string, isOwner: 
     usernameKey,
     salt: salt || prev?.salt || '',
     passwordHash: passwordHash || prev?.passwordHash || '',
-    isOwner: isOwner || usernameKey === OWNER_KEY,
+    isOwner: isOwner || usernameKey === OWNER_USERNAME_KEY,
     createdAt: prev?.createdAt ?? Date.now(),
   };
   writeOfflineAccounts(accounts);
@@ -128,7 +152,7 @@ function rememberOfflineAccount(username: string, usernameKey: string, isOwner: 
   }
 }
 
-function buildOfflineAccess(isOwner: boolean): GuestAccessState {
+export function buildOfflineAccess(isOwner: boolean): GuestAccessState {
   if (isOwner) {
     return {
       isAdmin: true,
@@ -151,11 +175,26 @@ function buildOfflineAccess(isOwner: boolean): GuestAccessState {
   };
 }
 
-function isNetworkError(err: unknown): boolean {
+function isBackendUnavailableError(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
   if (err instanceof TypeError) return true;
+  if (err instanceof ApiRequestError) {
+    if (
+      err.status === 0 ||
+      err.status === 404 ||
+      err.status === 405 ||
+      err.status === 501 ||
+      err.status === 502 ||
+      err.status === 503 ||
+      err.status === 504
+    ) {
+      return true;
+    }
+  }
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /failed to fetch|networkerror|load failed|offline|503|502|504/i.test(msg);
+  return /failed to fetch|networkerror|load failed|offline|404|405|501|502|503|504|backend api unavailable/i.test(
+    msg
+  );
 }
 
 export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -171,19 +210,31 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
     credentials: 'include',
     headers,
   });
+  const contentType = res.headers.get('content-type') || '';
   let body: unknown = null;
-  try {
-    body = await res.json();
-  } catch {
-    body = null;
+  if (contentType.includes('application/json')) {
+    try {
+      body = await res.json();
+    } catch {
+      body = null;
+    }
   }
   if (!res.ok) {
     const msg =
       body && typeof body === 'object' && 'error' in body && typeof (body as { error?: unknown }).error === 'string'
         ? (body as { error: string }).error
         : `Request failed (${res.status})`;
-    throw new Error(msg);
+    if ([404, 405, 501, 502, 503, 504].includes(res.status)) {
+      backendUnavailable = true;
+    }
+    throw new ApiRequestError(msg, res.status);
   }
+  if (!contentType.includes('application/json') || body === null) {
+    // Static SPA host returned HTML (e.g. index.html fallback) instead of API JSON
+    backendUnavailable = true;
+    throw new ApiRequestError('Backend API unavailable (404)', 404);
+  }
+  backendUnavailable = false;
   return body as T;
 }
 
@@ -209,11 +260,12 @@ export async function fetchCurrentSession(): Promise<GuestAuthSession | null> {
       offline: false,
     };
   } catch (err) {
-    if (!isNetworkError(err)) {
+    if (!isBackendUnavailableError(err)) {
       setInMemoryAuthToken(null);
       return null;
     }
-    // Offline fallback: restore last locally authenticated guest account
+    backendUnavailable = true;
+    // Offline / static-host fallback: restore last locally authenticated guest account
     try {
       if (typeof localStorage === 'undefined') return null;
       const activeKey = localStorage.getItem(OFFLINE_ACTIVE_KEY);
@@ -257,10 +309,14 @@ export async function registerGuestAccount(username: string, password: string): 
       offline: false,
     };
   } catch (err) {
-    if (!isNetworkError(err)) throw err;
+    if (!isBackendUnavailableError(err)) throw err;
+    backendUnavailable = true;
+    if (key === OWNER_USERNAME_KEY) {
+      throw new Error('That username is reserved for the Owner. Use Sign In.');
+    }
     const accounts = readOfflineAccounts();
-    if (accounts[key] || key === OWNER_KEY) {
-      throw new Error('That guest username is already registered locally. Switch to Sign In.');
+    if (accounts[key]) {
+      throw new Error('That guest username is already registered on this device. Switch to Sign In.');
     }
     rememberOfflineAccount(cleanName, key, false, salt, hash);
     const starter = defaultSave();
@@ -299,30 +355,51 @@ export async function loginGuestAccount(username: string, password: string): Pro
       offline: false,
     };
   } catch (err) {
-    if (!isNetworkError(err)) throw err;
+    if (!isBackendUnavailableError(err)) throw err;
+    backendUnavailable = true;
     const accounts = readOfflineAccounts();
     const rec = accounts[key];
-    if (!rec || !rec.passwordHash) {
-      throw new Error('Offline mode: sign in with a guest account previously used on this device or create a new offline guest.');
+    if (rec && rec.passwordHash) {
+      const candidateHash = await hashOfflinePassword(password, rec.salt);
+      if (candidateHash !== rec.passwordHash) {
+        throw new Error('Incorrect password.');
+      }
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(OFFLINE_ACTIVE_KEY, rec.usernameKey);
+      }
+      return {
+        account: {
+          username: rec.username,
+          usernameKey: rec.usernameKey,
+          isOwner: rec.isOwner,
+          createdAt: rec.createdAt,
+        },
+        access: buildOfflineAccess(rec.isOwner),
+        save: loadSave(rec.usernameKey),
+        offline: true,
+      };
     }
-    const candidateHash = await hashOfflinePassword(password, rec.salt);
-    if (candidateHash !== rec.passwordHash) {
-      throw new Error('Incorrect password.');
+
+    if (key === OWNER_USERNAME_KEY) {
+      const ownerCandidate = await hashOfflinePassword(password, OWNER_OFFLINE_SALT);
+      if (ownerCandidate !== OWNER_OFFLINE_HASH) {
+        throw new Error('Incorrect password for this guest account.');
+      }
+      rememberOfflineAccount(OWNER_USERNAME, OWNER_USERNAME_KEY, true, OWNER_OFFLINE_SALT, OWNER_OFFLINE_HASH);
+      return {
+        account: {
+          username: OWNER_USERNAME,
+          usernameKey: OWNER_USERNAME_KEY,
+          isOwner: true,
+          createdAt: Date.now(),
+        },
+        access: buildOfflineAccess(true),
+        save: loadSave(OWNER_USERNAME_KEY),
+        offline: true,
+      };
     }
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(OFFLINE_ACTIVE_KEY, rec.usernameKey);
-    }
-    return {
-      account: {
-        username: rec.username,
-        usernameKey: rec.usernameKey,
-        isOwner: rec.isOwner,
-        createdAt: rec.createdAt,
-      },
-      access: buildOfflineAccess(rec.isOwner),
-      save: loadSave(rec.usernameKey),
-      offline: true,
-    };
+
+    throw new Error('Offline mode: sign in with a guest account previously used on this device or create a New Guest.');
   }
 }
 
@@ -331,7 +408,9 @@ export async function logoutGuestAccount(): Promise<void> {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(OFFLINE_ACTIVE_KEY);
     }
-    await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+    if (!isBackendUnavailableMode()) {
+      await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+    }
   } catch {
     // Offline logout clears local active marker gracefully
   } finally {
@@ -345,7 +424,7 @@ export async function syncAccountSave(
   accountKey?: string | null
 ): Promise<SaveData> {
   const dirtyKey = accountKey ? `${OFFLINE_DIRTY_PREFIX}${accountKey}` : null;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (isBackendUnavailableMode()) {
     if (dirtyKey && typeof localStorage !== 'undefined') {
       localStorage.setItem(dirtyKey, '1');
     }
@@ -362,7 +441,8 @@ export async function syncAccountSave(
     }
     return normalizeSaveData(res.save);
   } catch (err) {
-    if (isNetworkError(err)) {
+    if (isBackendUnavailableError(err)) {
+      backendUnavailable = true;
       if (dirtyKey && typeof localStorage !== 'undefined') {
         localStorage.setItem(dirtyKey, '1');
       }
@@ -373,7 +453,7 @@ export async function syncAccountSave(
 }
 
 export async function flushOfflineSaveQueue(accountKey: string | null): Promise<void> {
-  if (!accountKey || typeof localStorage === 'undefined' || !navigator.onLine) return;
+  if (!accountKey || typeof localStorage === 'undefined' || isBackendUnavailableMode()) return;
   const dirtyKey = `${OFFLINE_DIRTY_PREFIX}${accountKey}`;
   if (localStorage.getItem(dirtyKey) !== '1') return;
   const localSave = normalizeSaveData(JSON.parse(localStorage.getItem(getAccountStorageKey(accountKey)) || '{}'));
